@@ -12,7 +12,7 @@ Create a Postgres database and copy its pooled connection string into `DATABASE_
 
 Clerk handles the normal website login. Auth0 handles ChatGPT OAuth because its hosted issuer supports OAuth 2.1 Dynamic Client Registration and PKCE without requiring a custom domain.
 
-Create an Auth0 API with the audience `https://YOUR_HOST`, the `read:bank_data` permission, RS256 signing, RFC 9068 access tokens, and offline access enabled. Add a default user-delegated client grant for third-party applications with only `read:bank_data`, enable Dynamic Client Registration, and promote the chosen login connection to domain level. For a private deployment, bind a post-login Action that denies every account except the verified owner email.
+Create an Auth0 API with the audience `https://YOUR_HOST`, the `read:bank_data` and `write:classifications` permissions, RS256 signing, RFC 9068 access tokens, and offline access enabled. Add a default user-delegated client grant for third-party applications with only `read:bank_data`, enable Dynamic Client Registration, and promote the chosen login connection to domain level. For a private deployment, bind a post-login Action that denies every account except the verified owner email.
 
 Some clients send the root resource URL with a trailing slash. To support both forms, configure a second Auth0 API with the identifier `https://YOUR_HOST/` and the same settings and grant. The MCP server validates tokens for either root identifier. Retain the same private-owner restriction for both.
 
@@ -51,7 +51,7 @@ In ChatGPT, open **Settings → Security and login** and enable Developer mode. 
 
 If the connection was created before `/mcp` was excluded from the web-login redirect, open the connection and select **Refresh** before retrying. If ChatGPT continues to use the stale response, remove only that private ChatGPT connection and recreate it with the same MCP URL.
 
-Complete Auth0 sign-in with the allowed Google account and approve the `read:bank_data` consent. Then test these prompts:
+Complete Auth0 sign-in with the allowed Google account and approve `read:bank_data` and, for saving labels, `write:classifications`. Then test these prompts:
 
 - "Is my Revolut account connected?"
 - "Summarize my spending over the last 30 days."
@@ -88,6 +88,6 @@ Bank access remains read-only. Classification label writes require separate OAut
 
 ## Authorize classification labels
 
-Add `write:classifications` as a separate Auth0 API permission. Keep the default third-party grant restricted to `read:bank_data`. Grant the write permission only to a client that the owner authorizes to save classification labels, then obtain a new token with both scopes. Existing read tokens retain read-only access.
+The initial MCP challenge requests both scopes. Read-only tokens see only read tools. A direct write with a read-only token returns HTTP 403 with a Bearer `insufficient_scope` challenge for both scopes. Keep the default third-party grant restricted to `read:bank_data`. Grant the write permission only to a client that the owner authorizes to save classification labels, then obtain a new token with both scopes. Existing read tokens retain read-only access.
 
 Protected-resource metadata and write-tool metadata advertise the separate permission. The server rejects a write before storage when either scope is absent. Listing rules, upserting rules, deleting rules, and supported one-off overrides do not need active bank consent. These tools change labels and cannot move money. See [the classification and identity contract](mcp-financial-contract.md) for matching fields and override limits.

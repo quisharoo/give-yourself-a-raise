@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import {
   authenticateMcpRequest,
   getProtectedResourceMetadataUrl,
-  MCP_ACCESS_SCOPE,
+  MCP_CONSENT_SCOPES,
   McpAuthenticationError,
 } from "@/lib/mcp/auth";
 import { createMcpServer } from "@/lib/mcp/tools";
@@ -16,6 +16,7 @@ async function handleMcp(request: Request) {
     has_bearer_token: request.headers.get("authorization")?.startsWith("Bearer ") ?? false,
   });
 
+  const challenge = `Bearer resource_metadata="${getProtectedResourceMetadataUrl(request)}", scope="${MCP_CONSENT_SCOPES.join(" ")}"`;
   try {
     const user = await authenticateMcpRequest(request);
     logMcpEvent("authenticated", request, { scope_count: user.scopes.length });
@@ -24,21 +25,32 @@ async function handleMcp(request: Request) {
       enableJsonResponse: true,
       sessionIdGenerator: undefined,
     });
-    const server = createMcpServer(user.subject, appBaseUrl, undefined, user.scopes);
+    let insufficientScope = false;
+    const server = createMcpServer(user.subject, appBaseUrl, undefined, user.scopes, () => {
+      insufficientScope = true;
+    });
     await server.connect(transport);
     const response = await transport.handleRequest(request);
+    if (insufficientScope) {
+      return Response.json({ error: "insufficient_scope" }, {
+        status: 403,
+        headers: {
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": `${challenge}, error="insufficient_scope"`,
+        },
+      });
+    }
     response.headers.set("Cache-Control", "no-store");
     return response;
   } catch (error) {
     if (error instanceof McpAuthenticationError) {
       logMcpEvent("authentication_required", request, { reason: error.message });
-      const metadataUrl = getProtectedResourceMetadataUrl(request);
       return Response.json(
         { error: "unauthorized", error_description: error.message },
         {
           headers: {
             "Cache-Control": "no-store",
-            "WWW-Authenticate": `Bearer resource_metadata=\"${metadataUrl}\", scope=\"${MCP_ACCESS_SCOPE}\"`,
+            "WWW-Authenticate": challenge,
           },
           status: 401,
         },
