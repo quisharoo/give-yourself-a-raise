@@ -1,3 +1,4 @@
+import { collect } from "../../../warehouse/job";
 import { syntheticPersistence } from "./fixtures";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -13,6 +14,7 @@ function syntheticBank() {
     { length: 60 },
     (_, i) => ({
       booking_date: "2026-01-15",
+      value_date: "2026-01-16",
       creditor: { name: "Coffee kiosk" },
       credit_debit_indicator: "DBIT",
       entry_reference: `private-entry-${i}`,
@@ -663,6 +665,8 @@ test("MCP caps complete compact snake_case pages by bytes and retains opt-in ful
     .array(z.record(z.string(), z.unknown()))
     .parse(content(full).transactions);
   assert.equal(fullRows[0].raw_descriptor, "Coffee kiosk");
+  assert.equal(fullRows[0].booking_date, "2026-01-15");
+  assert.equal(fullRows[0].value_date, "2026-01-16");
   assert.ok(fullRows[0].classification_reason);
   const compactBytes = Buffer.byteLength(JSON.stringify(compact));
   const fullBytes = Buffer.byteLength(JSON.stringify(full));
@@ -1667,4 +1671,61 @@ test("reconnect uses the provider session hash and can still read legacy scoped 
   assert.ok(rows.every((row) => row.account_ref === initialRef));
   assert.equal(rows.find((row) => row.transaction_ref === oldTransactionRef)?.purpose_source, "transaction_override");
   assert.ok(rows.some((row) => row.purpose_source === "user_rule"));
+});
+
+test("warehouse follows read-only MCP pages across all accounts and statuses", async (t) => {
+  const previous = process.env.BANK_CONNECTION_ENCRYPTION_KEY;
+  process.env.BANK_CONNECTION_ENCRYPTION_KEY = Buffer.alloc(32, 18).toString("base64");
+  t.after(() => {
+    if (previous === undefined) delete process.env.BANK_CONNECTION_ENCRYPTION_KEY;
+    else process.env.BANK_CONNECTION_ENCRYPTION_KEY = previous;
+  });
+  const { dependencies } = syntheticBank();
+  const connection = dependencies.getBankConnection;
+  dependencies.getBankConnection = async subject => ({
+    ...(await connection(subject))!, provider: "Revolut",
+  });
+  dependencies.getAccountDetails = async id => ({ identification_hash: id, currency: "EUR" });
+  const now = new Date("2026-01-20T08:00:00Z");
+  const calls: string[] = [];
+  const result = await collect(async (name, args) => {
+    calls.push(name);
+    if (name !== "get_connection_status") {
+      assert.equal(args.date_from, "2026-01-07");
+      assert.equal(args.date_to, "2026-01-20");
+    }
+    return content(await invoke(dependencies, "tools/call",
+      { name, arguments: args }, "owner", ["read:bank_data"]));
+  }, now);
+  assert.equal(result.result, "ok");
+  assert.deepEqual(calls.slice(0, 2), ["get_connection_status", "get_account_summary"]);
+  assert.ok(calls.length > 3 && calls.slice(2).every(name => name === "find_transactions"));
+  assert.equal(result.accounts.length, 2);
+  assert.equal(result.accounts[0].balances[0].amount_decimal, "10.00");
+  assert.equal(result.transactions.length, 120);
+  assert.equal(result.transactions.filter(row => row.status === "PDNG").length, 2);
+  assert.equal(result.transactions[0].amount_decimal, "-0.10");
+});
+
+test("warehouse records expired consent and discards unstable or partial reads", async () => {
+  const now = new Date("2026-01-20T08:00:00Z");
+  const expired = await collect(async () => ({
+    consent: { state: "expired", expires_at: "2026-01-19T00:00:00Z" },
+  }), now);
+  assert.equal(expired.result, "consent_expired");
+  assert.equal(expired.expiry, "2026-01-19T00:00:00Z");
+  for (const stability of ["stable", "details_unavailable"]) {
+    const calls: string[] = [];
+    const result = await collect(async name => {
+      calls.push(name);
+      if (name === "get_connection_status") return { connected: true, provider: "Revolut" };
+      if (name === "get_account_summary") return {
+        accounts: [{ account_ref: "test", account_ref_stability: stability, balances: [] }],
+      };
+      return { status: "all", next_cursor: null, matched_count: 1, transactions: [] };
+    }, now);
+    assert.equal(result.result, "stale");
+    assert.equal("accounts" in result, false);
+    assert.equal(calls.length, stability === "stable" ? 3 : 2);
+  }
 });
