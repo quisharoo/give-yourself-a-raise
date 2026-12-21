@@ -121,7 +121,7 @@ test("real MCP initialize/list/call carries account selection, exact whole-resul
     version: "0.1.0",
   });
   const listed = await invoke(dependencies, "tools/list", {});
-  assert.equal(z.array(z.unknown()).parse(listed.tools).length, 11);
+  assert.equal(z.array(z.unknown()).parse(listed.tools).length, 8);
   const summary = content(
     await call(dependencies, "get_account_summary", range),
   );

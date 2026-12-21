@@ -111,7 +111,7 @@ test("hosted MCP authorizes only the owner while preserving bearer-only connecto
     assert.match(response.headers.get("content-type") ?? "", /^application\/json\b/);
     assert.equal(
       response.headers.get("www-authenticate"),
-      `Bearer resource_metadata="${appBaseUrl}/.well-known/oauth-protected-resource", scope="read:bank_data"`,
+      `Bearer resource_metadata="${appBaseUrl}/.well-known/oauth-protected-resource", scope="read:bank_data write:classifications"`,
     );
     const body = z.object({
       error: z.literal("unauthorized"),
@@ -160,13 +160,23 @@ test("hosted MCP authorizes only the owner while preserving bearer-only connecto
         "get_recurring_transactions",
         "get_transaction_totals",
         "list_classification_rules",
-        "upsert_classification_rule",
-        "delete_classification_rule",
-        "set_transaction_override",
         "summarize_spending",
       ].sort());
-      for (const tool of tools) {
-        assert.equal(tool.annotations?.readOnlyHint, !["upsert_classification_rule", "delete_classification_rule", "set_transaction_override"].includes(tool.name));
+      assert.ok(tools.every((tool) => tool.annotations?.readOnlyHint));
+      const writes = ["upsert_classification_rule", "delete_classification_rule", "set_transaction_override"];
+      for (const name of writes) {
+        const denied = await POST(connectorRequest(token, "tools/call", { name, arguments: {} }));
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers.get("www-authenticate"),
+          `Bearer resource_metadata="${appBaseUrl}/.well-known/oauth-protected-resource", scope="read:bank_data write:classifications", error="insufficient_scope"`);
+        assert.deepEqual(await denied.json(), { error: "insufficient_scope" });
+      }
+      const authorized = await signToken({ ...connector.claims, scope: "read:bank_data write:classifications" });
+      const full = await POST(connectorRequest(authorized, "tools/list"));
+      const all = ListToolsResultSchema.parse(rpcResponseSchema.parse(await full.json()).result).tools;
+      assert.deepEqual(all.map((tool) => tool.name).sort(), [...tools.map((tool) => tool.name), ...writes].sort());
+      for (const tool of all) {
+        assert.equal(tool.annotations?.readOnlyHint, !writes.includes(tool.name));
         assert.equal(tool.annotations?.destructiveHint, tool.name === "delete_classification_rule");
       }
     });

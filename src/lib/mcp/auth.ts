@@ -5,6 +5,8 @@ import { getPrivateOwnerSubject } from "@/lib/auth/owner";
 export const MCP_CLASSIFICATION_SCOPE = "write:classifications";
 export const MCP_ACCESS_SCOPE = "read:bank_data";
 
+export const MCP_CONSENT_SCOPES = [MCP_ACCESS_SCOPE, MCP_CLASSIFICATION_SCOPE] as const;
+
 export interface AuthenticatedMcpUser {
   clientId: string;
   scopes: string[];
