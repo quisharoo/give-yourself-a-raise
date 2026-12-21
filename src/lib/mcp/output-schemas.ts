@@ -118,6 +118,8 @@ const transaction = object({
   },
   project: nullable(string),
   raw_descriptor: string,
+  booking_date: nullable(date),
+  value_date: nullable(date),
   provider_amount_decimal: decimal,
   category_label: string,
   confidence,
@@ -126,7 +128,7 @@ const transaction = object({
   classification_reason: string,
   event_kind: { type: "string", enum: ["unknown", "refund", "reversal"] },
   zero_amount: boolean,
-}, ["raw_descriptor", "provider_amount_decimal", "category_label", "confidence",
+}, ["booking_date", "value_date", "raw_descriptor", "provider_amount_decimal", "category_label", "confidence",
   "matched_rule_id", "classification_source", "classification_reason", "event_kind", "zero_amount"]);
 const analysisProperties = {
   estimate: string,

@@ -219,6 +219,11 @@ async function main() {
       "CSV preserves empty, NULL, comma, quote, and newline",
     );
 
+    execFileSync("psql", [
+      "-Xqw", "-v", "ON_ERROR_STOP=1", "-h", socketDirectory, "-p", "5432",
+      "-U", "storage_fixture", "-d", "postgres", "-f", join(repoRoot, "warehouse/test.sql"),
+    ], { env: commandEnv, stdio: "pipe" });
+
     process.env.DATABASE_URL =
       "postgres://synthetic-local-fixture.invalid/postgres";
     process.env.BANK_CONNECTION_ENCRYPTION_KEY = Buffer.alloc(32, 29).toString(
