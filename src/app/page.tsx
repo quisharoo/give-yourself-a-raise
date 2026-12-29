@@ -1,7 +1,9 @@
+import { LegalLinks } from "@/app/legal-page";
 import type { ReactNode } from "react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
+import { getWebAuthMode } from "@/lib/auth/clerk";
 import { getWebUserSubject } from "@/lib/auth/web-user";
 import { getBankConnection } from "@/lib/connections/store";
 
@@ -36,7 +38,8 @@ export default async function Home({
     headerStore.get("host") ||
     null;
   const hasSession = Boolean(connection);
-  const shouldUseFixtureOnFirstPaint = isLocalHost(currentHost) && !hasSession;
+  const shouldUseFixtureOnFirstPaint = !hasSession &&
+    (isLocalHost(currentHost) || process.env.NODE_ENV !== "production");
   const bankCountries = [
     { code: "IE", label: "Ireland" },
     { code: "ES", label: "Spain" },
@@ -51,6 +54,9 @@ export default async function Home({
             <button className="button button-secondary" type="submit">Disconnect bank</button>
           </form>
         ) : null}
+        {getWebAuthMode() === "password" && (
+          <a className="underline" href="/api/auth/logout">Sign out</a>
+        )}
       </section>
 
       {callbackError ? <Callout tone="danger">{callbackError}</Callout> : null}
@@ -69,6 +75,7 @@ export default async function Home({
         initialAnalysis={shouldUseFixtureOnFirstPaint ? sampleSpendingAnalysisFixture : null}
         initialSource={shouldUseFixtureOnFirstPaint ? "fixture" : null}
       />
+      <LegalLinks />
     </main>
   );
 }
@@ -89,7 +96,7 @@ function Callout({
           ? "callout-warning"
           : "callout-neutral";
 
-  return <div className={`callout ${toneClass}`}>{children}</div>;
+  return <div role={tone === "danger" ? "alert" : "status"} className={`callout ${toneClass}`}>{children}</div>;
 }
 
 function firstValue(value: string | string[] | undefined) {
@@ -108,9 +115,10 @@ function getExpectedOrigin() {
   }
 
   try {
-    return new URL(appBaseUrl).origin;
+    const url = new URL(appBaseUrl);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
   } catch {
-    return appBaseUrl;
+    return null;
   }
 }
 
@@ -135,9 +143,6 @@ function getCallbackUrl() {
 }
 
 function isLocalHost(host: string | null) {
-  if (!host) {
-    return false;
-  }
-
-  return host.startsWith("localhost:") || host.startsWith("127.0.0.1:") || host === "[::1]";
+  const name = host?.toLowerCase().replace(/:\d+$/, "");
+  return name === "localhost" || name === "127.0.0.1" || name === "[::1]" || name?.endsWith(".local");
 }

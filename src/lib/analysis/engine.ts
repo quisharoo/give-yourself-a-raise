@@ -1,3 +1,4 @@
+import { DEFAULT_ANALYSIS_WINDOW_DAYS } from "@/lib/banking/dates";
 import { normalizeTransaction, normalizeAccountTransactions, type NormalizedTransaction, type ClassificationInput, matchesFinancialFilter, type FinancialFilter } from "@/lib/analysis/classification";
 import {
   transactionStatus,
@@ -32,7 +33,6 @@ interface MerchantAggregate {
   transactions: NormalizedTransaction[];
 }
 
-const DEFAULT_ANALYSIS_WINDOW_DAYS = 90;
 const BRIEF_TARGET_RATIO = 0.1;
 const ONE_OFF_THRESHOLD = 100;
 

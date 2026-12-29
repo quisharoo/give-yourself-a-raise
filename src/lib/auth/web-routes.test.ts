@@ -12,6 +12,7 @@ import { syntheticPersistence } from "../mcp/fixtures";
 const require = createRequire(import.meta.url);
 let clerkUser: string | null = "user_private_owner";
 let connection: BankConnection | null;
+let saveFailure: Error | null = null;
 let revokeFailure: Error | null = null;
 let readFailure: Error | null = null;
 let providerExpiry: unknown = undefined;
@@ -42,7 +43,11 @@ replaceExports("next/headers", {
 });
 replaceExports("../connections/store", {
   getBankConnection: async (subject: string) => { effects.push(`load:${subject}`); return connection; },
-  saveBankConnection: async (input: { consentExpiresAt: string | null }) => { effects.push("save"); savedConsentExpiry = input.consentExpiresAt; },
+  saveBankConnection: async (input: { consentExpiresAt: string | null }) => {
+    effects.push("save");
+    if (saveFailure) throw saveFailure;
+    savedConsentExpiry = input.consentExpiresAt;
+  },
   deleteBankConnection: async (subject: string, sessionId: string) => {
     effects.push(`delete:${subject}:${sessionId}`);
     return true;
@@ -88,6 +93,7 @@ beforeEach(() => {
   clerkUser = "user_private_owner";
   connection = { connectionId: "synthetic-generation", connectedAt: "2026-11-13", consentExpiresAt: null, country: "IE", provider: "Test", sessionId: "stored-owner-session", subject: "user_private_owner" };
   revokeFailure = null;
+  saveFailure = null;
   readFailure = null;
   providerExpiry = undefined; savedConsentExpiry = undefined;
   effects.length = 0;
@@ -326,5 +332,52 @@ test("callback persists actual provider expiry and keeps missing or malformed ex
     providerExpiry = provider;
     const response = await callbackRoute.GET(request("/api/enable-banking/callback?code=test-code&state=state"));
     assert.equal(response.status, 307); assert.equal(savedConsentExpiry, expected);
+  }
+});
+
+test("analysis rejects invalid ranges before requesting bank data", async () => {
+  for (const [from, to, reason] of [
+    ["2026-02-29", "2026-03-01", /calendar/],
+    ["2026-01-02", "2026-01-01", /before/],
+    ["2024-01-01", "2025-01-02", /366/],
+  ] as const) {
+    effects.length = 0;
+    const response = await analysisRoute.GET(request(
+      `/api/enable-banking/analysis?dateFrom=${from}&dateTo=${to}`,
+    ));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, reason);
+    assert.deepEqual(effects, ["load:user_private_owner"]);
+  }
+});
+
+test("callback ignores missing codes and unrelated consent states without exchanging or saving", async () => {
+  for (const query of ["state=state", "code=example", "code=example&state=other"]) {
+    const response = await callbackRoute.GET(request(`/api/enable-banking/callback?${query}`));
+    assert.equal(response.status, 307);
+    assert.ok(new URL(response.headers.get("location")!).searchParams.has("error"));
+    assert.deepEqual(effects, []);
+  }
+});
+
+test("failed persistence revokes just the newly issued session and hides the storage error", async () => {
+  saveFailure = new Error("private-storage-message");
+  const response = await callbackRoute.GET(request("/api/enable-banking/callback?code=example&state=state"));
+  assert.deepEqual(effects, ["create", "save", "revoke:created-session"]);
+  const location = new URL(response.headers.get("location")!);
+  assert.ok(location.searchParams.has("error"));
+  assert.doesNotMatch(location.href, /private-storage-message|created-session/);
+});
+
+test("web reads distinguish expired bank consent from an unrelated provider 401", async () => {
+  for (const route of [sessionRoute, analysisRoute]) {
+    for (const code of ["EXPIRED_SESSION", "INVALID_SIGNATURE"]) {
+      readFailure = new EnableBankingError("private", 401, { error: code });
+      const response = await route.GET(request("/api/enable-banking/analysis"));
+      assert.equal(response.status, 401);
+      const { error } = await response.json();
+      assert.equal(error.includes("expired"), code === "EXPIRED_SESSION");
+      assert.ok(!error.includes("private"));
+    }
   }
 });

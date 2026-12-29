@@ -11,9 +11,11 @@ import {
   getSession,
   getSessionOverview,
   hasEnableBankingConfig,
+  normalizeAccountReferences,
 } from "@/lib/enable-banking/client";
 import { writeEnableBankingCapture } from "@/lib/enable-banking/local-capture";
-import type { EnableBankingSessionAccountReference } from "@/lib/enable-banking/types";
+import { safeBankFailure } from "@/lib/banking/reader";
+import { dashboardDates } from "@/lib/banking/dates";
 
 export const runtime = "nodejs";
 
@@ -30,11 +32,7 @@ export async function GET(request: NextRequest) {
     }
     const sessionId = connection.sessionId;
 
-    const dateFrom =
-      request.nextUrl.searchParams.get("dateFrom")?.trim() ??
-      new Date(Date.now() - 1000 * 60 * 60 * 24 * 90).toISOString().slice(0, 10);
-    const dateTo =
-      request.nextUrl.searchParams.get("dateTo")?.trim() ?? new Date().toISOString().slice(0, 10);
+    const { dateFrom, dateTo } = dashboardDates(request.nextUrl.searchParams);
     const summary = request.nextUrl.searchParams.get("summary") === "1";
 
     if (summary) {
@@ -116,7 +114,7 @@ export async function GET(request: NextRequest) {
     if (error instanceof EnableBankingError) {
       return NextResponse.json(
         {
-          error: "Unable to read the bank connection. Please try again.",
+          error: safeBankFailure(error).message,
         },
         { status: error.status ?? 500 },
       );
@@ -129,20 +127,4 @@ export async function GET(request: NextRequest) {
       { status: 500 },
     );
   }
-}
-
-function normalizeAccountReferences(
-  accounts: Array<EnableBankingSessionAccountReference | string>,
-): EnableBankingSessionAccountReference[] {
-  return accounts.map((account) => {
-    if (typeof account === "string") {
-      return { uid: account };
-    }
-
-    return {
-      iban: account.iban,
-      name: account.name,
-      uid: account.uid,
-    };
-  });
 }

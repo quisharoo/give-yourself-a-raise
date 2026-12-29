@@ -4,7 +4,7 @@
   --background: oklch(0.975 0.006 98);
   --background-deep: oklch(0.954 0.01 95);
   --foreground: oklch(0.22 0.02 95);
-  --muted: oklch(0.54 0.015 90);
+  --muted: oklch(0.48 0.015 90);
   --line: oklch(0.89 0.01 96);
   --line-strong: oklch(0.76 0.015 95);
   --panel: rgba(255, 255, 255, 0.78);
@@ -68,6 +68,8 @@ a {
 
 .topline-bar {
   display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
   align-items: center;
   min-height: 2rem;
 }
@@ -81,6 +83,8 @@ a {
 }
 
 .shell-panel {
+  min-width: 0;
+  overflow-wrap: anywhere;
   position: relative;
   border: 1px solid rgba(107, 97, 72, 0.12);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.72));
@@ -336,7 +340,7 @@ a {
   background: rgba(255, 255, 255, 0.68);
   padding: 0.8rem 0.9rem;
   color: var(--foreground);
-  font-size: 0.95rem;
+  font-size: 1rem;
   font-weight: 650;
   letter-spacing: 0;
   outline: none;
@@ -352,7 +356,10 @@ a {
 .bank-result-list {
   display: grid;
   gap: 0.45rem;
-  min-height: 4.4rem;
+}
+
+.bank-result-list:empty {
+  display: none;
 }
 
 .bank-result {
@@ -378,7 +385,7 @@ a {
   background: rgba(255, 255, 255, 0.86);
 }
 
-.bank-result[data-selected="true"] {
+.bank-result[aria-pressed="true"] {
   border-color: color-mix(in oklab, var(--accent) 48%, white);
   background: color-mix(in oklab, var(--accent-soft) 58%, white);
 }
@@ -403,38 +410,22 @@ a {
 }
 
 .bank-result-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 0.95rem;
   font-weight: 750;
   color: var(--foreground);
 }
 
 .bank-result-meta,
-.bank-picker-note,
-.bank-picker-empty {
+.bank-picker-note {
   font-size: 0.82rem;
   line-height: 1.45;
   color: var(--muted);
 }
 
-.bank-picker-empty {
-  align-self: center;
-  padding: 0.9rem;
-  border-radius: 1rem;
-  border: 1px dashed rgba(107, 97, 72, 0.18);
-  background: rgba(255, 255, 255, 0.44);
-}
-
 .bank-psu-strip {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.55rem;
-}
-
-.bank-picker-footer {
-  display: grid;
   gap: 0.55rem;
 }
 
@@ -588,8 +579,8 @@ a {
     color 180ms ease;
 }
 
-.target-mode-button[data-active="true"],
-.target-preset[data-active="true"] {
+.target-mode-button[aria-pressed="true"],
+.target-preset[aria-pressed="true"] {
   background: var(--foreground);
   border-color: color-mix(in oklab, var(--foreground) 14%, white);
   color: white;
@@ -615,6 +606,7 @@ a {
 }
 
 .target-input {
+  min-width: 0;
   width: 100%;
   border: 0;
   background: transparent;
@@ -857,7 +849,17 @@ a {
   display: none;
 }
 
+.disclosure-arrow {
+  font-size: 1.4rem;
+  line-height: 1;
+}
+
+.brief-details[open] .disclosure-arrow {
+  transform: rotate(90deg);
+}
+
 .brief-details-meta {
+  margin-left: auto;
   font-size: 0.85rem;
   font-weight: 600;
   color: var(--muted);
@@ -874,6 +876,7 @@ a {
 }
 
 .skeleton {
+  max-width: 100%;
   position: relative;
   overflow: hidden;
   border-radius: 999px;
@@ -983,8 +986,12 @@ a {
   }
 
   .brief-control-row {
-    grid-template-columns: auto minmax(8rem, 12rem) 1fr;
+    grid-template-columns: auto minmax(12rem, 1fr);
     align-items: center;
+  }
+
+  .target-preset-row {
+    grid-column: 1 / -1;
   }
 
   .bank-picker-controls {
@@ -992,7 +999,7 @@ a {
   }
 
   .action-row {
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) minmax(6rem, auto);
     align-items: center;
   }
 
@@ -1040,5 +1047,42 @@ a {
 
   .boundary-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.password-input {
+  width: 100%;
+  min-width: 0;
+  padding: 0.8rem 1rem;
+  font-size: 1rem;
+  background: white;
+  border: 1px solid var(--muted);
+  border-radius: 1rem;
+}
+
+[aria-invalid="true"] {
+  outline: 2px solid var(--danger);
+}
+
+:is(a, button, summary, select, input):focus-visible {
+  outline: 3px solid var(--accent-deep);
+  outline-offset: 3px;
+}
+
+.target-input-wrap:has([aria-invalid="true"]) {
+  border-color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after {
+    animation: none;
+  }
+
+  .button,
+  .target-mode-button,
+  .target-preset,
+  .bank-result {
+    transition: none;
+    transform: none;
   }
 }

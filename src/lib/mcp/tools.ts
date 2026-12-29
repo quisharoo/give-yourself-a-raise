@@ -7,6 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 
+import { dateRange, defaultDateRange, DEFAULT_ANALYSIS_WINDOW_DAYS } from "@/lib/banking/dates";
 import { analyzeSpending } from "@/lib/analysis/engine";
 import { observeAccountTransactionIdentities } from "@/lib/analysis/identity-observation";
 import {
@@ -53,8 +54,6 @@ import {
 } from "@/lib/transactions";
 import {
   accountRef,
-  dateRange,
-  defaultDateRange,
   queryTransactions,
   readTransactionQuery,
   transactionResult,
@@ -549,7 +548,7 @@ async function executeTool(
   }
 
   if (name === "summarize_spending") {
-    const range = readDateRange(rawArguments, 90);
+    const range = readDateRange(rawArguments, DEFAULT_ANALYSIS_WINDOW_DAYS);
     const { accounts } = await loadAccounts(
       range,
       readAccountRefs(rawArguments),

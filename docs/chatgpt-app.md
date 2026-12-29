@@ -6,7 +6,7 @@ This is a private-first deployment checklist. It keeps the banking tools read-on
 
 ### Neon
 
-Create a Postgres database and copy its pooled connection string into `DATABASE_URL`. The app creates the small `bank_connections` table on first use. Only the encrypted Enable Banking session ID and connection metadata are stored; transaction payloads are fetched on demand.
+Create a Postgres database and copy its pooled connection string into `DATABASE_URL`. The app creates its tables on first use. It stores the encrypted Enable Banking session ID, connection and fetch metadata, classification rules, one-off labels and opaque identity evidence. It fetches bank transactions on demand. Disconnecting a bank leaves the owner’s classification records in place. See the [storage and identity contract](mcp-financial-contract.md#stable-references-and-safe-overrides).
 
 ### Clerk and Auth0
 

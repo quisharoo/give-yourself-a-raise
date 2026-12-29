@@ -17,6 +17,10 @@ npm run dev -- --hostname localhost
 
 Keep `localhost`: with `127.0.0.1`, Next.js forwards requests to `localhost` and every page fails with "socket hang up". Open the local URL printed by Next.js and sign in with the printed password. Look for **Sample analysis**. The missing Enable Banking warning is expected.
 
+### Local bank captures
+
+Leave `ENABLE_BANKING_CAPTURE_LOCAL` unset for normal development. Setting it to `1` outside production and Vercel can write raw bank responses, including session identifiers and transaction data, to `.local/enable-banking-captures/`. Use synthetic data for debugging. Keep this directory private, exclude it from shared archives, and delete captures when finished. Disconnecting the bank does not remove local files.
+
 ## Connect a bank or ChatGPT
 
 Follow the [setup guide](docs/chatgpt-app.md) for Neon, Clerk, Enable Banking and ChatGPT. Use the owner's Clerk user ID for `PRIVATE_PLUGIN_SUBJECT` and generate `BANK_CONNECTION_ENCRYPTION_KEY` once with `openssl rand -base64 32`. See the [MCP contract](docs/mcp-financial-contract.md) for permissions and classification tools.
