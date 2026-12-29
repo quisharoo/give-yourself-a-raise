@@ -345,3 +345,50 @@ test("zero amount is only a flag, and only self-describing bank codes hint refun
   assert.equal(result.filter((row) => row.event_kind === "refund").length, 1);
   assert.equal(result.filter((row) => row.event_kind === "reversal").length, 1);
 });
+
+test("selection distinguishes bank direction, event, zero value and weekend from signed amount", () => {
+  const rows = [
+    transaction(1, { booking_date: "2026-01-17", transaction_amount: { amount: "-0.00", currency: "EUR" } }),
+    transaction(2, { credit_debit_indicator: "CRDT", debtor: { name: "Kiosk" },
+      bank_transaction_code: { code: "CARD_REFUND" }, transaction_amount: { amount: "-2", currency: "EUR" } }),
+  ];
+  const weekend = run(rows, { week_part: "weekend", direction: "debit", zero_amount: true });
+  assert.equal(weekend.matched_count, 1);
+  assert.equal(weekend.transactions![0].direction, "debit");
+  const refund = run(rows, { week_part: "weekday", direction: "credit", event_kind: "refund", zero_amount: false });
+  assert.equal(refund.matched_count, 1);
+  assert.equal(refund.transactions![0].amount_decimal, "2");
+  assert.equal(run(rows, { event_kind: "reversal" }).matched_count, 0);
+});
+
+test("canonical merchant keys avoid substring collisions and exclusions also inspect the descriptor", () => {
+  const rows = ["Amazon Prime", "Amazon Store", "Amzn Digital"].map((name, i) =>
+    transaction(i, { creditor: { name } }));
+  const result = run(rows, { merchant_key: "amazon", exclude_merchant: "DiGiTal" });
+  assert.equal(result.matched_count, 1);
+  assert.equal(result.transactions![0].merchant_key, "amazon");
+  assert.equal(result.transactions![0].raw_descriptor, "Amazon Store");
+  assert.equal(run(rows, { has_project: true }).matched_count, 0);
+  assert.equal(run(rows, { has_project: false, override_supported: false }).matched_count, 3);
+});
+
+test("amount sorting stays exact within currencies and binds selection and order across pages", () => {
+  const rows = ["9007199254740993.02", "9007199254740993.01", "9999999999999999"].map((amount, i) =>
+    transaction(i, { transaction_amount: { amount, currency: i === 2 ? "USD" : "EUR" } }));
+  const now = Date.parse("2026-02-02T00:00:00Z");
+  const first = run(rows, { sort: "largest", direction: "debit", zero_amount: false, limit: 1 }, now);
+  assert.equal(first.transactions![0].amount_decimal, "-9007199254740993.02");
+  assert.equal(first.page_offset, 0);
+  assert.equal(first.remaining_count, 2);
+  assert.equal(first.cursor_expires_at, "2026-02-02T00:15:00.000Z");
+  const next = run([...rows].reverse(), { cursor: first.next_cursor }, now + 1);
+  assert.equal(next.page_offset, 1);
+  assert.equal(next.cursor_expires_at, null);
+  assert.equal(next.transactions![0].amount_decimal, "-9007199254740993.01");
+  assert.equal(next.transactions![1].currency, "USD");
+  for (const changed of [{ sort: "smallest" }, { zero_amount: true }, { direction: "credit" }])
+    assert.throws(() => run(rows, { cursor: first.next_cursor, ...changed }, now), /filters differ/);
+  assert.equal(run(rows, { sort: "smallest" }).transactions![0].amount_decimal, "-9007199254740993.01");
+  assert.equal(run([transaction(1), transaction(2, { booking_date: "2026-01-02" })],
+    { sort: "oldest" }).transactions![0].date, "2026-01-02");
+});

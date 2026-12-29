@@ -121,7 +121,7 @@ test("real MCP initialize/list/call carries account selection, exact whole-resul
     version: "0.1.0",
   });
   const listed = await invoke(dependencies, "tools/list", {});
-  assert.equal(z.array(z.unknown()).parse(listed.tools).length, 8);
+  assert.equal(z.array(z.unknown()).parse(listed.tools).length, 10);
   const summary = content(
     await call(dependencies, "get_account_summary", range),
   );
@@ -337,6 +337,8 @@ test("MCP expired consent blocks all bank-data tools and returns safe structured
     "summarize_spending",
     "compare_spending_periods",
     "get_recurring_transactions",
+    "get_transaction_breakdown",
+    "preview_classification_rule",
   ]) {
     const result = await call(dependencies, name, range);
     assert.equal(result.isError, true);
@@ -1667,4 +1669,307 @@ test("reconnect uses the provider session hash and can still read legacy scoped 
   assert.ok(rows.every((row) => row.account_ref === initialRef));
   assert.equal(rows.find((row) => row.transaction_ref === oldTransactionRef)?.purpose_source, "transaction_override");
   assert.ok(rows.some((row) => row.purpose_source === "user_rule"));
+});
+
+test("breakdown pages fit the complete tool budget and offsets traverse groups without omissions", async () => {
+  const { dependencies } = syntheticBank();
+  dependencies.getAllAccountTransactions = async () => Array.from({ length: 60 }, (_, i) => ({
+    booking_date: "2026-01-03", creditor: { name: "Synthetic retailer " + i },
+    credit_debit_indicator: "DBIT", status: "BOOK",
+    transaction_amount: { amount: "12.34", currency: "EUR" },
+  }));
+  const merchants = new Set<string>();
+  let offset: number | null = 0;
+  let pages = 0;
+  while (offset !== null) {
+    const result = await call(dependencies, "get_transaction_breakdown", {
+      ...range, group_by: ["merchant_key"], offset,
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 16000);
+    assert.doesNotMatch(JSON.stringify(result), /private-account|private-iban|server-session/);
+    const page = z.object({
+      matched_groups: z.literal(60), next_offset: z.number().nullable(),
+      groups: z.array(z.object({ key: z.object({ merchant_key: z.string() }) })),
+    }).parse(content(result));
+    for (const { key } of page.groups) {
+      assert.ok(!merchants.has(key.merchant_key));
+      merchants.add(key.merchant_key);
+    }
+    assert.ok(page.next_offset === null || page.next_offset === offset + page.groups.length);
+    offset = page.next_offset;
+    assert.ok(++pages <= 60);
+  }
+  assert.equal(merchants.size, 60);
+  assert.ok(pages > 2);
+});
+
+test("unknown tools and invalid reports cannot trigger transaction reads", async () => {
+  const { dependencies, calls } = syntheticBank();
+  let sessions = 0;
+  const getSession = dependencies.getSession;
+  dependencies.getSession = async (id) => { sessions++; return getSession(id); };
+  const unknown = await call(dependencies, "unsupported_tool", {});
+  assert.equal(unknown.isError, true);
+  assert.equal(sessions, 0);
+  for (const [name, filters] of [
+    ["get_transaction_breakdown", { group_by: ["purpose", "purpose"] }],
+    ["get_transaction_breakdown", { group_by: ["purpose"], previous_to: "2026-01-05" }],
+    ["get_transaction_breakdown", { group_by: ["merchant_key"], order_by: "expense_increase" }],
+    ["get_transaction_breakdown", { group_by: ["private_field"] }],
+    ["get_recurring_transactions", { next_from: "2026-02-29" }],
+    ["get_recurring_transactions", { next_from: "2026-02-01", next_to: "2026-01-01" }],
+    ["get_recurring_transactions", { limit: 51 }],
+    ["get_recurring_transactions", { offset: -1 }],
+    ["get_recurring_transactions", { min_observations: 0 }],
+    ["preview_classification_rule", { delete_rule_id: "missing" }],
+    ["preview_classification_rule", { rule: { id: "incomplete" } }],
+    ["summarize_spending", { misspelled_filter: "private_input" }],
+  ] as const) {
+    const result = await call(dependencies, name, { ...range, ...filters });
+    assert.equal(result.isError, true, name);
+    assert.doesNotMatch(JSON.stringify(result), /private_input|private_field/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("connection metadata supports a single-account read without fetching other transactions or balances", async () => {
+  const { dependencies, calls } = syntheticBank();
+  const balances: string[] = [];
+  dependencies.getAccountBalances = async (id) => { balances.push(id); return []; };
+  const status = content(await call(dependencies, "get_connection_status", {}));
+  const accounts = z.array(z.object({
+    account_ref: z.string(), account_type: z.literal("CARD"), currency: z.literal("EUR"),
+  })).parse(status.accounts);
+  assert.equal(calls.length, 0);
+  const summary = content(await call(dependencies, "get_account_summary", {
+    ...range, account_refs: [accounts[1].account_ref],
+  }));
+  assert.deepEqual(balances, ["private-account-two"]);
+  assert.deepEqual(calls.map((item) => item.accountId), balances);
+  z.array(z.object({
+    account_ref: z.literal(accounts[1].account_ref), name: z.literal("Linked account 2"),
+    status_counts: z.object({ BOOK: z.literal(59), PDNG: z.literal(1), UNKNOWN: z.literal(0) }),
+    transaction_currencies: z.tuple([z.literal("EUR")]),
+  })).length(1).parse(summary.accounts);
+});
+
+test("comparisons reuse identical reads and guard against cross-currency subtraction", async () => {
+  const { dependencies, calls } = syntheticBank();
+  dependencies.getSession = async () => ({ accounts: ["private-account"] });
+  const window = {
+    current_from: range.date_from, current_to: range.date_to,
+    previous_from: range.date_from, previous_to: range.date_to,
+  };
+  await call(dependencies, "compare_spending_periods", window);
+  assert.equal(calls.length, 1);
+  dependencies.getAllAccountTransactions = async () => ["EUR", "USD"].map((currency, index) => ({
+    booking_date: index ? "2025-12-10" : "2026-01-10", status: "BOOK",
+    creditor: { name: "Coffee kiosk" }, credit_debit_indicator: "DBIT",
+    transaction_amount: { amount: "3.75", currency },
+  }));
+  const dates = { ...window, previous_from: "2025-12-01", previous_to: "2025-12-31" };
+  const legacy = content(await call(dependencies, "compare_spending_periods", dates));
+  assert.equal(typeof legacy.discretionary_monthly_change, "number");
+  assert.match(String(legacy.comparison_warning), /Disregard/);
+  const report = content(await call(dependencies, "compare_spending_periods", {
+    ...dates, guard_monthly_change: true,
+  }));
+  assert.equal(report.baseline_comparison, "different_currencies");
+  assert.equal(report.discretionary_monthly_change, null);
+  const changes = z.array(z.object({ currency: z.string(), expense: z.string() })).parse(report.exact_changes);
+  assert.deepEqual(changes, [{ currency: "EUR", expense: "3.75" }, { currency: "USD", expense: "-3.75" }]);
+});
+
+test("rule previews respect protected flows, compare replacements and deletions, and cannot save labels", async () => {
+  const { dependencies } = syntheticBank();
+  dependencies.getSession = async () => ({ accounts: ["private-account"] });
+  dependencies.getAllAccountTransactions = async () => ["CARD_PAYMENT", "INTERNAL_TRANSFER", "CARD_REFUND", "CARD_PAYMENT"].map((code, index) => ({
+    booking_date: "2026-01-07", status: index === 3 ? "PDNG" : "BOOK",
+    creditor: { name: "Coffee kiosk" }, credit_debit_indicator: "DBIT",
+    bank_transaction_code: { code }, transaction_amount: { amount: "2.00", currency: "EUR" },
+  }));
+  const rule = {
+    id: "example", priority: 10, purpose: "business", project: "Side", flow_kind: "expense",
+    merchant_text: "Coffee", direction: "debit", except_amount: null,
+  } as const;
+  const writes: string[] = [];
+  dependencies.upsertFinancialRule = async () => { writes.push("save"); return rule; };
+  dependencies.deleteFinancialRule = async () => { writes.push("delete"); return true; };
+  const preview = async (args: Record<string, unknown>) =>
+    content(await call(dependencies, "preview_classification_rule", { ...range, ...args }));
+  const added = await preview({ rule, example_limit: 1 });
+  assert.equal(added.operation, "create");
+  assert.equal(added.evaluated, 3);
+  assert.equal(added.matched_after, 3);
+  assert.equal(added.changed_count, 3);
+  assert.equal(added.flow_changes, 0);
+  assert.equal(added.project_changes, 3);
+  assert.deepEqual(added.affected_totals, [{ currency: "EUR", count: 3, debit: "6.00", credit: "0", net: "-6.00" }]);
+  assert.equal(z.array(z.unknown()).parse(added.examples).length, 1);
+  assert.doesNotMatch(JSON.stringify(added), /private-account|raw_descriptor|server-session/);
+  dependencies.listFinancialRules = async () => [rule];
+  const replaced = await preview({ rule: { ...rule, flow_kind: "transfer" } });
+  assert.equal(replaced.operation, "replace");
+  assert.equal(replaced.flow_changes, 1);
+  assert.equal(replaced.changed_count, 1);
+  const removed = await preview({ delete_rule_id: "example" });
+  assert.equal(removed.operation, "delete");
+  assert.equal(removed.matched_before, 3);
+  assert.equal(removed.matched_after, 0);
+  assert.equal(removed.project_changes, 3);
+  const masked = await preview({ rule: { ...rule, id: "lower", priority: 1, project: null } });
+  assert.equal(masked.matched_after, 0);
+  const provenance = await preview({ rule: { ...rule, id: "winner", priority: 15 } });
+  assert.equal(provenance.provenance_only, 3);
+  assert.equal(provenance.changed_count, 0);
+  assert.deepEqual(writes, []);
+});
+
+test("stored label selectors work while disconnected and never broaden across record types", async () => {
+  const { dependencies } = syntheticBank();
+  const rule = {
+    id: "side-business", priority: 5, purpose: "business", project: "Side", flow_kind: "expense",
+    merchant_key: "coffee", direction: "debit", except_amount: null,
+  } as const;
+  const override = {
+    transaction_ref: "txn_" + "a".repeat(43), purpose: "personal", project: null, flow_kind: "expense",
+  } as const;
+  dependencies.getBankConnection = async () => { throw new Error("No bank reads"); };
+  dependencies.listFinancialRules = async () => [rule];
+  dependencies.listTransactionOverrides = async () => [override];
+  for (const selector of [{ id: rule.id }, { merchant: "COF" }, { purpose: "business" }, { project: "Side" }, { kind: "rules" }]) {
+    const result = await call(dependencies, "list_classification_rules", selector);
+    assert.deepEqual(content(result), { rules: [rule], overrides: [] });
+  }
+  for (const selector of [{ transaction_ref: override.transaction_ref }, { kind: "overrides" }]) {
+    const result = await call(dependencies, "list_classification_rules", selector);
+    assert.deepEqual(content(result), { rules: [], overrides: [override] });
+  }
+  assert.deepEqual(content(await call(dependencies, "list_classification_rules", { flow_kind: "income" })),
+    { rules: [], overrides: [] });
+});
+
+test("preview and searches use saved one-off precedence and the same pending filters as totals", async (t) => {
+  const prior = process.env.BANK_CONNECTION_ENCRYPTION_KEY;
+  process.env.BANK_CONNECTION_ENCRYPTION_KEY = Buffer.alloc(32, 71).toString("base64");
+  t.after(() => {
+    if (prior === undefined) delete process.env.BANK_CONNECTION_ENCRYPTION_KEY;
+    else process.env.BANK_CONNECTION_ENCRYPTION_KEY = prior;
+  });
+  const { dependencies } = syntheticBank();
+  dependencies.getSession = async () => ({ accounts: ["private-account"] });
+  dependencies.getAccountDetails = async () => ({ identification_hash: "example" });
+  dependencies.getAllAccountTransactions = async () => ["BOOK", "BOOK", "PDNG"].map((status, i) => ({
+    booking_date: "2026-01-03", status, entry_reference: "private-" + i,
+    creditor: { name: "Amazon Prime" }, credit_debit_indicator: "DBIT",
+    transaction_amount: { amount: "12.00", currency: "EUR" },
+  }));
+  const rule = {
+    id: "prime", priority: 1, purpose: "business", project: "Side", flow_kind: "expense",
+    merchant_key: "amazon_prime", direction: "debit", except_amount: null,
+  } as const;
+  dependencies.listFinancialRules = async () => [rule];
+  const search = async (filters: Record<string, unknown>) =>
+    content(await call(dependencies, "find_transactions", { ...range, detail: "full", ...filters }));
+  const [first] = z.array(z.object({ transaction_ref: z.string(), confidence: z.string() }))
+    .parse((await search({})).transactions);
+  await dependencies.setTransactionOverride("owner", {
+    transaction_ref: first.transaction_ref, purpose: "personal", project: null, flow_kind: null,
+  });
+  const filters = {
+    matched_rule_id: "prime", merchant_key: "amazon_prime", confidence: first.confidence,
+    purpose_source: "user_rule", classification_source: "user_rule", has_project: true,
+    override_supported: true, direction: "debit", week_part: "weekend", zero_amount: false,
+  };
+  const page = await search(filters);
+  assert.equal(page.matched_count, 1);
+  const totals = content(await call(dependencies, "get_transaction_totals", { ...range, ...filters }));
+  assert.deepEqual(page.totals, totals.totals);
+  assert.deepEqual(page.pending, totals.pending);
+  assert.equal(z.object({ matched_count: z.number() }).parse(page.pending).matched_count, 1);
+  const manual = await search({ purpose_source: "transaction_override", has_project: false });
+  assert.equal(manual.matched_count, 1);
+  assert.equal(z.object({ matched_count: z.number() }).parse(manual.pending).matched_count, 0);
+  const preview = content(await call(dependencies, "preview_classification_rule", {
+    ...range, rule: { ...rule, purpose: "personal", project: null },
+  }));
+  assert.equal(preview.overridden_matches, 1);
+  assert.equal(preview.purpose_changes, 1);
+  assert.equal(preview.changed_count, 1);
+  assert.deepEqual((await search(filters)).totals, page.totals);
+});
+
+test("recurring stream selectors apply before paging and keep predictions separate from observations", async () => {
+  const { dependencies } = syntheticBank();
+  dependencies.getSession = async () => ({ accounts: ["private-account"] });
+  const streams: Array<[string, string[], number]> = [
+    ["Coffee kiosk", ["10.00", "12.00", "14.00"], 1],
+    ["Amazon Prime", ["20.00", "19.00", "18.00"], 2],
+    ["Home store", ["20.00", "22.00"], 7],
+  ];
+  dependencies.getAllAccountTransactions = async () => streams.flatMap(([merchant, amounts, day]) => amounts.map((amount, i) => ({
+    creditor: { name: String(merchant) }, booking_date: `2025-0${i + 1}-0${day}`,
+    credit_debit_indicator: "DBIT" as const, transaction_amount: { amount, currency: "EUR" },
+    status: "BOOK", bank_transaction_code: { code: "CARD_PAYMENT" },
+  })));
+  const report = async (args: Record<string, unknown>) => {
+    const result = await call(dependencies, "get_recurring_transactions", {
+      date_from: "2025-01-01", date_to: "2025-03-31", ...args,
+    });
+    assert.notEqual(result.isError, true);
+    return z.object({
+      evaluated_on: z.string(), matched_count: z.number(), next_offset: z.number().nullable(),
+      cadence_totals: z.array(z.object({ count: z.number(), sum_last_amounts_decimal: z.string() })),
+      recurring: z.array(z.object({
+        merchant: z.string(), latest_change: z.string().nullable(), next_expected_date: z.string().nullable(),
+        days_until_expected: z.number().nullable(), amount_changes_truncated: z.boolean(),
+      })),
+    }).parse(content(result));
+  };
+  const due = await report({ sort: "next_due", limit: 1 });
+  assert.equal(due.matched_count, 3);
+  assert.equal(due.next_offset, 1);
+  assert.equal(due.recurring[0].merchant, "Coffee kiosk");
+  assert.equal(due.recurring[0].latest_change, "increase");
+  assert.equal(due.recurring[0].days_until_expected,
+    (Date.parse("2025-04-01") - Date.parse(due.evaluated_on)) / 86400000);
+  assert.deepEqual(due.cadence_totals, [{ count: 2, sum_last_amounts_decimal: "32.00" }]);
+  assert.equal((await report({ sort: "next_due", offset: 2 })).recurring[0].days_until_expected, null);
+  const selected = await report({
+    merchant: "AMAZON", min_observations: 3, latest_change: "decrease",
+    cadence: "monthly", next_from: "2025-04-02", next_to: "2025-04-02", confidence: "medium",
+    charge_state: "insufficient_evidence",
+  });
+  assert.equal(selected.matched_count, 1);
+  assert.equal(selected.recurring[0].merchant, "Amazon Prime");
+  assert.equal((await report({ cadence: "unknown" })).matched_count, 1);
+  assert.equal((await report({ min_observations: 4 })).matched_count, 0);
+  assert.equal((await report({ latest_change: "unchanged" })).matched_count, 0);
+  assert.equal((await report({ sort: "recent" })).recurring[0].merchant, "Amazon Prime");
+  assert.equal((await report({ sort: "largest" })).recurring[0].merchant, "Home store");
+});
+
+test("weekly reports flag truncated price history and can omit cross-account observations", async () => {
+  const { dependencies } = syntheticBank();
+  dependencies.getAllAccountTransactions = async (id) => {
+    const second = id === "private-account-two";
+    return Array.from({ length: second ? 1 : 12 }, (_, i) => ({
+      booking_date: new Date(Date.UTC(2025, 0, second ? 2 : 1 + 7 * i)).toISOString().slice(0, 10),
+      creditor: { name: "Coffee kiosk" }, credit_debit_indicator: "DBIT", status: "BOOK",
+      transaction_amount: { amount: String(10 + i), currency: "EUR" },
+      bank_transaction_code: { code: "CARD_PAYMENT" },
+    }));
+  };
+  const args = { date_from: "2025-01-01", date_to: "2025-04-01", cadence: "weekly" };
+  const report = content(await call(dependencies, "get_recurring_transactions", args));
+  z.array(z.object({
+    amount_changes_truncated: z.literal(true), amount_change_count: z.literal(11),
+    amount_changes: z.array(z.unknown()).length(10),
+  })).length(1).parse(report.recurring);
+  z.array(z.unknown()).length(1).parse(report.merchant_amount_changes);
+  const focused = content(await call(dependencies, "get_recurring_transactions", {
+    ...args, include_merchant_changes: false,
+  }));
+  assert.deepEqual(focused.recurring, report.recurring);
+  assert.deepEqual(focused.merchant_amount_changes, []);
 });

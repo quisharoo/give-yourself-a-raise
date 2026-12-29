@@ -27,6 +27,8 @@ test("publishes the private Revolut tool set", () => {
       "compare_spending_periods",
       "list_classification_rules",
       "get_recurring_transactions",
+      "get_transaction_breakdown",
+      "preview_classification_rule",
       "upsert_classification_rule",
       "delete_classification_rule",
       "set_transaction_override",

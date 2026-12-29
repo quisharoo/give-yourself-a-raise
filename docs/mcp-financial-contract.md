@@ -4,7 +4,7 @@ The MCP gives agents the same stored classifications, exact per-currency totals,
 
 ## Classification reads and writes
 
-`list_classification_rules` returns the authenticated owner's rules and supported transaction overrides. Listing and editing classifications does not require active bank consent.
+`list_classification_rules` returns the authenticated owner's rules and supported transaction overrides. Listing and editing classifications does not require active bank consent. Use `id` or `merchant` to select rules, or `transaction_ref` to select a single override. The `kind` selector accepts `rules`, `overrides` or `all`. Either record type can be filtered by stored `purpose`, `project` and `flow_kind`.
 
 Bank reads require `read:bank_data`. These label tools require both `read:bank_data` and the separate `write:classifications` OAuth permission:
 
@@ -19,6 +19,28 @@ A rule matches either an exact canonical `merchant_key` or case-insensitive lite
 Rules assign `purpose`, nullable `project`, and nullable `flow_kind`. Purpose is `business`, `personal`, or `unassigned`. Economic flows are `expense`, `income`, `revenue`, `refund`, `transfer`, and `unknown`. A one-off override wins purpose, project, and explicit flow labels over merchant rules and generic funding defaults. Its flow cannot replace bank-backed internal movement, a refund, or a reversal.
 
 Each MCP read loads one classification snapshot and uses it for transaction rows, exact totals, spending estimates, both comparison periods, and recurrence. Production snapshot reads select rules and supported overrides in one database statement. Changed classifications invalidate existing paging fingerprints.
+
+### Check a rule before saving it
+
+`preview_classification_rule` requires only read access and active bank consent. It simulates a complete rule against booked rows in the selected accounts and dates, defaulting to a 90-day window. An existing ID simulates replacement. To preview deletion, supply `delete_rule_id` instead of `rule`.
+
+```json
+{
+  "rule": {
+    "id": "coffee-supplies",
+    "priority": 10,
+    "merchant_text": "Coffee kiosk",
+    "direction": "debit",
+    "except_amount": null,
+    "purpose": "business",
+    "project": "Office",
+    "flow_kind": "expense"
+  },
+  "example_limit": 3
+}
+```
+
+Check `changed_count` and `affected_totals` for transactions whose purpose, project or flow would change. Each contributes once, even when several labels change. `matched_after` counts winning rule matches including those subject to one-off overrides. `provenance_only` counts changes to the winning rule or purpose source with unchanged labels. Examples show up to 10 changed rows, with 5 by default and 0 for totals only. The usual bank read records fetch and identity evidence. The preview saves no rules or overrides and cannot predict future transactions.
 
 ## Owner defaults and seed migration
 
@@ -60,13 +82,17 @@ Fetch metadata records the last attempt and `last_success`. A failed attempt pre
 
 Recurring analysis consumes booked expenses and request-local successful fetch evidence. It groups streams by account, merchant, currency, purpose, and project. Weekly, fortnightly, monthly, and quarterly inference require at least three observations. Annual inference permits two. Supported concurrent amount streams can separate bills from one merchant. Month-end calendar addition clamps to the last valid day.
 
+In `get_recurring_transactions`, use `merchant`, `cadence` (including `unknown`), `confidence`, `charge_state` and `min_observations` to narrow the streams. `latest_change` compares the last two amounts of an inferred stream. `next_from` and `next_to` select inclusive predicted dates independently of the bank history window. Sort by `merchant`, `next_due` (unknowns last), `recent` or `largest` (within currency). Check `evaluated_on` when interpreting `days_until_expected`. A negative value alone cannot establish that a payment was missed.
+
+`cadence_totals` sums each matching stream’s last charge once by currency and known cadence before paging. This includes historical streams. Treat these figures as observed amounts. `amount_changes_truncated` flags a stream with more than ten price changes. Set `include_merchant_changes` to false to omit the separate cross-account observations. Stream-specific filters such as cadence do not apply to those observations.
+
 Business merchants with a single observation remain visible as insufficient-evidence candidates. They do not acquire a predicted billing date. `merchant_amount_changes` separately reports observed merchant amount changes across accounts, with account provenance and an explicit warning that the same subscription has not been proved. Those observations do not establish recurring identity or overdue status.
 
 Overdue-not-observed requires supported cadence and a fresh, completed request covering the expected date through the evaluation date. It is not proof of cancellation or nonbilling. Failed reads, pending charges, insufficient history, stale coverage, and ambiguous charges cannot establish an overdue charge. `history_complete` remains `unknown` because provider pagination does not prove complete historical bank activity.
 
 ## Tool arguments
 
-`get_account_summary` returns an opaque `account_ref` for each account. Search, totals, spending summaries, comparisons and recurring reports accept an optional nonempty `account_refs` array. Omit it to include all linked accounts. Unknown references fail before account data is fetched.
+`get_connection_status` includes the account references and available account types and currencies without reading balances or transactions. `get_account_summary` accepts selected `account_refs` and reports counts by status and the transaction currencies observed in the requested period. Search, totals, spending summaries, comparisons and recurring reports accept an optional nonempty `account_refs` array. Omit it to include all linked accounts. Unknown references fail before account data is fetched.
 
 `get_connection_status` reads the provider's actual consent expiry and warns within seven days. Expired consent returns a clear reconnect error.
 
@@ -84,11 +110,40 @@ For example, `find_transactions` accepts:
 }
 ```
 
-Search and totals share date, merchant, category, absolute `min_amount`, absolute `max_amount`, account and status filters. Amount bounds accept numbers or exact decimal strings. Dates must be real calendar dates, ordered and at most 366 days apart. Dates default to the last 30 days. `get_transaction_totals` takes the same filters without `limit`, `detail` or `cursor` and returns no rows. Pass `next_cursor` as `cursor` for the next page; other filters may be omitted or repeated unchanged.
+Search and totals share date, merchant, category, absolute `min_amount`, absolute `max_amount`, account and status filters. Amount bounds accept numbers or exact decimal strings. Dates must be real calendar dates, ordered and at most 366 days apart. Dates default to the last 30 days. `get_transaction_totals` takes the same filters without `limit`, `detail`, `sort` or `cursor` and returns no rows. Pass `next_cursor` as `cursor` for the next page. Omit other filters or repeat them unchanged. Check `page_offset`, `remaining_count` and `cursor_expires_at` for progress. Sort by `newest` (default), `oldest`, `largest` or `smallest`. Amount order uses exact magnitudes within currency.
 
-Supported bank statuses are `BOOK`, `CNCL`, `HOLD`, `OTHR`, `PDNG`, `RJCT` and `SCHD`. Missing or unrecognized status becomes local `UNKNOWN`, never booked. Explicit bank codes are forwarded to the provider and enforced locally. `all` and `UNKNOWN` omit the provider status filter. `all` adds `status_counts` and `totals_by_status` so pending amounts stay distinct from settled ones. Monthly summaries and comparisons use only `BOOK` rows, report excluded status counts, and label their monthly projections as estimates alongside exact period totals.
+Search, totals and breakdowns also support these filters together.
+
+- Use `merchant_key` for exact matches. Full detail returns this key and `direction`. Both `merchant` and `exclude_merchant` test literal text in the merchant name or descriptor, ignoring case.
+- Use `purpose_source`, `classification_source`, `confidence`, `matched_rule_id`, `override_supported` and `has_project` to audit labels. A rule can match even when a one-off label takes precedence.
+- Use `direction` (`debit` or `credit`), `event_kind`, `zero_amount` and `week_part` (`weekday` or `weekend`) to select activity by bank evidence.
+
+Supported bank statuses are `BOOK`, `CNCL`, `HOLD`, `OTHR`, `PDNG`, `RJCT` and `SCHD`. Missing or unrecognized status becomes local `UNKNOWN`, never booked. The default booked query retrieves all available statuses and enforces `BOOK` locally. Other explicit bank codes are forwarded to the provider and enforced locally. `all` and `UNKNOWN` omit the provider status filter. `all` adds `status_counts` and `totals_by_status` so pending amounts stay distinct from settled ones. Monthly summaries and comparisons use only `BOOK` rows, report excluded status counts, and label their monthly projections as estimates alongside exact period totals.
 
 Balance and transaction `amount_decimal` strings are authoritative. Direction comes from `CRDT` or `DBIT`, independently of the provider amount's sign. Malformed amounts or directions fail with a safe error. Zero amount does not establish an authorization, and a credit does not establish a refund: only self-describing refund or reversal bank codes produce those event hints.
+
+## Comparing activity
+
+For example, ask `get_transaction_breakdown` which merchants drove a change in project spending.
+
+```json
+{
+  "date_from": "2026-10-01",
+  "date_to": "2026-10-31",
+  "previous_from": "2026-09-01",
+  "previous_to": "2026-09-30",
+  "flow_kind": "expense",
+  "group_by": ["project", "merchant_key"],
+  "order_by": "expense_increase",
+  "limit": 10
+}
+```
+
+Choose one or two distinct dimensions from the tool schema. The report defaults to `BOOK`. Use `status: "all"` for separate groups per status. Rankings are separate for each currency and status. `min_count` accepts groups reaching the threshold in either period. Sort by `expense`, `debit`, `credit`, `count`, `key`, `expense_increase` or `expense_decrease`. The last two require both previous dates. Calendar buckets use absolute dates, with weeks starting on Monday. Use `weekday` to compare days of the week across different dates.
+
+`observed_in` distinguishes groups seen in both windows from groups seen in only one. An absent period is null and counts as zero only for calculating current minus previous. Check `comparison.overlapping` and `comparison.equal_length` before drawing conclusions. For breakdowns and recurring reports, repeat the same arguments with `next_offset` as `offset` until it is null. A breakdown page can contain fewer than 50 groups to fit the 16,000-byte budget. Restart from zero if data changes.
+
+For whole-period comparisons, `compare_spending_periods` returns `exact_changes` by currency. Set `guard_monthly_change` to true to return a null monthly change when a baseline is missing or currencies differ. Older calls retain a numeric value for compatibility. Only use it when `baseline_comparison` is `comparable`.
 
 ## Local verification
 
