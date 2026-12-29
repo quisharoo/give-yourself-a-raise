@@ -5,6 +5,8 @@ import { z } from "zod";
 
 import {
   normalizeAccountTransactions,
+  PURPOSE_SOURCES,
+  financialRuleSchema,
   financialFilterShape,
   matchesFinancialFilter,
   type ClassificationInput,
@@ -36,14 +38,30 @@ const amountFilter = z.union([
   z.number().finite().nonnegative(),
 ]);
 const statusSchema = z.enum([...BANK_TRANSACTION_STATUSES, "UNKNOWN", "all"]);
+export const accountRefsSchema = z.array(financialRuleSchema.shape.account_ref.unwrap()).min(1).max(100);
+export const confidenceSchema = z.enum(["high", "medium", "low"]);
+export const sourceSchema = z.enum(["transaction_override", "user_rule", "family", "heuristic", "rule"]);
+export const eventSchema = z.enum(["unknown", "refund", "reversal"]);
+const sortSchema = z.enum(["newest", "oldest", "largest", "smallest"]);
+export const selectionShape = {
+  direction: z.enum(["debit", "credit"]).optional().describe("Bank direction, independent of amount sign or economic flow."),
+  merchant_key: financialRuleSchema.shape.merchant_key.describe("Exact canonical key from a full transaction or merchant breakdown."),
+  exclude_merchant: z.string().trim().min(1).max(200).optional().describe("Exclude this literal substring in merchant or descriptor, ignoring case."),
+  purpose_source: z.enum(PURPOSE_SOURCES).optional(),
+  classification_source: sourceSchema.optional(),
+  confidence: confidenceSchema.optional().describe("Category confidence, independent of label provenance."),
+  matched_rule_id: financialRuleSchema.shape.id.optional().describe("Includes matches masked by a one-off override."),
+  event_kind: eventSchema.optional().describe("Self-describing bank events only."),
+  override_supported: z.boolean().optional(),
+  has_project: z.boolean().optional(),
+  zero_amount: z.boolean().optional(),
+  week_part: z.enum(["weekday", "weekend"]).optional().describe("Saturday and Sunday are weekends on the bank date."),
+};
 const queryShape = {
+  ...selectionShape,
   ...financialFilterShape,
   status: statusSchema.optional(),
-  account_refs: z
-    .array(z.string().regex(/^acc_[A-Za-z0-9_-]{43}$/))
-    .min(1)
-    .max(100)
-    .optional(),
+  account_refs: accountRefsSchema.optional(),
   category: z.string().trim().min(1).max(100).optional(),
   date_from: z.string().optional(),
   date_to: z.string().optional(),
@@ -55,6 +73,7 @@ export const transactionQuerySchema = z.object(queryShape).strict();
 export const transactionPageSchema = z
   .object({
     ...queryShape,
+    sort: sortSchema.optional().describe("Newest first by default. Amount sorts use absolute values within each currency."),
     detail: z.enum(["compact", "full"]).optional(),
     cursor: z.string().max(12000).optional(),
     limit: z.number().int().min(1).max(50).optional(),
@@ -63,6 +82,8 @@ export const transactionPageSchema = z
 
 const resolvedQuerySchema = z
   .object({
+    ...selectionShape,
+    sort: sortSchema.optional(),
     purpose: financialFilterShape.purpose,
     project: financialFilterShape.project,
     flow_kind: financialFilterShape.flow_kind,
@@ -163,7 +184,9 @@ export function readTransactionQuery(
       : undefined;
   const defaults = cursor?.query ?? defaultDateRange(30, now);
   const values = { ...defaults, ...parsed.data };
+  const selected = z.object({ ...selectionShape, sort: sortSchema.optional() }).parse(values);
   const query: TransactionQuery = {
+    ...selected,
     ...(values.purpose ? { purpose: values.purpose } : {}),
     ...(values.project ? { project: values.project } : {}),
     ...(values.flow_kind ? { flow_kind: values.flow_kind } : {}),
@@ -229,13 +252,16 @@ function decodeCursor(value: string, scope: QueryScope, now: number): Cursor {
   return parsed.data;
 }
 
-export function queryTransactions(
+export function matchingRows(
   accounts: EnableBankingAccountSnapshot[],
   query: TransactionQuery,
   scope: QueryScope,
   rules: ClassificationInput = [],
 ) {
-  const rows = accounts
+  const minimum = query.min_amount === null ? null : parseDecimal(query.min_amount);
+  const maximum = query.max_amount === null ? null : parseDecimal(query.max_amount);
+  const excluded = query.exclude_merchant?.toLowerCase();
+  return accounts
     .flatMap((account) =>
       normalizeAccountTransactions(
         {
@@ -254,6 +280,8 @@ export function queryTransactions(
           date: classified.date,
           currency: classified.currency,
           merchant: classified.merchant,
+          merchant_key: classified.merchantKey,
+          direction: transaction.credit_debit_indicator === "DBIT" ? "debit" : "credit",
           category_key: classified.classification.categoryKey,
           category_label:
             CATEGORY_LABELS[classified.classification.categoryKey],
@@ -277,7 +305,6 @@ export function queryTransactions(
           status: transactionStatus(transaction.status),
           zero_amount: money.magnitude.coefficient === BigInt(0),
           event_kind: transactionEventKind(transaction.bank_transaction_code),
-          amount: Number(formatDecimal(money.signed)),
           amount_decimal: formatDecimal(money.signed),
           provider_amount_decimal: transaction.transaction_amount.amount,
           account_ref: accountRef(scope, account.accountId),
@@ -290,6 +317,18 @@ export function queryTransactions(
     )
     .filter(
       ({ row, money, classified }) =>
+        (!query.direction || row.direction === query.direction) &&
+        (!query.merchant_key || row.merchant_key === query.merchant_key) &&
+        (!query.purpose_source || row.purpose_source === query.purpose_source) &&
+        (!query.classification_source || row.classification_source === query.classification_source) &&
+        (!query.confidence || row.confidence === query.confidence) &&
+        (!query.matched_rule_id || row.matched_rule_id === query.matched_rule_id) &&
+        (!query.event_kind || row.event_kind === query.event_kind) &&
+        (query.override_supported === undefined || row.override_supported === query.override_supported) &&
+        (query.has_project === undefined || (row.project !== null) === query.has_project) &&
+        (query.zero_amount === undefined || row.zero_amount === query.zero_amount) &&
+        (!query.week_part || [0, 6].includes(new Date(row.date).getUTCDay()) === (query.week_part === "weekend")) &&
+        (!excluded || (!row.merchant.toLowerCase().includes(excluded) && !row.raw_descriptor.toLowerCase().includes(excluded))) &&
         matchesFinancialFilter(classified, query) &&
         (query.status === "all" || row.status === query.status) &&
         row.date >= query.date_from &&
@@ -298,17 +337,28 @@ export function queryTransactions(
         (!query.merchant ||
           row.merchant.toLowerCase().includes(query.merchant) ||
           row.raw_descriptor.toLowerCase().includes(query.merchant)) &&
-        (query.min_amount === null ||
-          compareDecimal(money.magnitude, parseDecimal(query.min_amount)) >=
-            0) &&
-        (query.max_amount === null ||
-          compareDecimal(money.magnitude, parseDecimal(query.max_amount)) <= 0),
+        (!minimum || compareDecimal(money.magnitude, minimum) >= 0) &&
+        (!maximum || compareDecimal(money.magnitude, maximum) <= 0),
     )
-    .sort(
-      (a, b) =>
-        compareText(b.row.date, a.row.date) ||
-        compareText(a.identity, b.identity),
-    );
+    .sort((a, b) => {
+      if (query.sort === "largest" || query.sort === "smallest") {
+        const amount = compareDecimal(a.money.magnitude, b.money.magnitude);
+        const order = compareText(a.row.currency, b.row.currency) ||
+          (query.sort === "largest" ? -amount : amount);
+        if (order) return order;
+      }
+      const date = compareText(a.row.date, b.row.date);
+      return (query.sort === "oldest" ? date : -date) || compareText(a.identity, b.identity);
+    });
+}
+
+export function queryTransactions(
+  accounts: EnableBankingAccountSnapshot[],
+  query: TransactionQuery,
+  scope: QueryScope,
+  rules: ClassificationInput = [],
+) {
+  const rows = matchingRows(accounts, query, scope, rules);
   const occurrences = new Map<string, number>();
   const transactions = rows.map(({ row, identity, classified }) => {
     const occurrence = (occurrences.get(identity) ?? 0) + 1;
@@ -332,6 +382,20 @@ export function queryTransactions(
         ]),
       )
       .digest("hex"),
+    summary: transactionTotals(rows, query),
+  };
+}
+
+// Aggregate reads have no cursor and need neither synthetic transaction
+// references nor a serialized copy of the complete result for a fingerprint.
+export function transactionTotals(rows: ReturnType<typeof matchingRows>, query: TransactionQuery) {
+  return {
+    date_from: query.date_from,
+    date_to: query.date_to,
+    matched_count: rows.length,
+    status: query.status,
+    totals_scope:
+      "Exact totals of all matching bank-returned rows before pagination, by currency. Bank history completeness and card balance reconciliation are not guaranteed.",
     totals: exactTotals(rows),
     classified_totals: classifiedTotals(rows),
     status_counts: Object.fromEntries(
@@ -357,7 +421,7 @@ type MoneyRow = {
   row: { currency: string };
   money: ReturnType<typeof transactionMoney>;
 };
-function exactTotals(rows: MoneyRow[]) {
+export function exactTotals(rows: MoneyRow[]) {
   const currencies = new Map<
     string,
     { debit: Decimal; credit: Decimal; net: Decimal; count: number }
@@ -387,7 +451,7 @@ function exactTotals(rows: MoneyRow[]) {
     }));
 }
 
-function classifiedTotals(
+export function classifiedTotals(
   rows: Array<MoneyRow & { row: MoneyRow["row"] & { flow_kind: string } }>,
 ) {
   return [...new Set(rows.map(({ row }) => row.currency))]
@@ -423,11 +487,24 @@ export function transactionResult(
   paging: boolean,
   now = Date.now(),
 ) {
-  const { query, cursor, limit } = request;
+  const { cursor } = request;
   if (cursor && cursor.fingerprint !== result.fingerprint)
     throw new TransactionInputError(
       "Bank transactions changed. Restart the search to avoid missing or repeating rows.",
     );
+  return {
+    ...result.summary,
+    ...(paging ? transactionPage(result, request, scope, now) : {}),
+  };
+}
+
+function transactionPage(
+  result: ReturnType<typeof queryTransactions>,
+  request: ReturnType<typeof readTransactionQuery>,
+  scope: QueryScope,
+  now: number,
+) {
+  const { query, cursor, limit } = request;
   const offset = cursor?.offset ?? 0;
   const requestedEnd = Math.min(offset + limit, result.transactions.length);
   const candidates = result.transactions
@@ -449,6 +526,8 @@ export function transactionResult(
       project: row.project,
       ...(request.detail === "full"
         ? {
+            merchant_key: row.merchant_key,
+            direction: row.direction,
             raw_descriptor: row.raw_descriptor,
             provider_amount_decimal: row.provider_amount_decimal,
             category_label: row.category_label,
@@ -480,29 +559,15 @@ export function transactionResult(
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return {
-    date_from: query.date_from,
-    date_to: query.date_to,
-    matched_count: result.transactions.length,
-    status: query.status,
-    status_counts: result.status_counts,
-    ...(result.totals_by_status
-      ? { totals_by_status: result.totals_by_status }
-      : {}),
-    totals: result.totals,
-    classified_totals: result.classified_totals,
-    totals_scope:
-      "Exact totals of all matching bank-returned rows before pagination, by currency. Bank history completeness and card balance reconciliation are not guaranteed.",
-    ...(paging
-      ? {
-          transactions,
-          page_limited_by_size: end < requestedEnd,
-          next_cursor:
-            end < result.transactions.length
-              ? `${encoded}.${sign(scope, "transaction-cursor-v1", encoded)}`
-              : null,
-          truncated: end < result.transactions.length,
-        }
-      : {}),
+    transactions,
+    page_offset: offset,
+    remaining_count: result.transactions.length - end,
+    cursor_expires_at: end < result.transactions.length ? new Date(payload.expires).toISOString() : null,
+    page_limited_by_size: end < requestedEnd,
+    next_cursor: end < result.transactions.length
+      ? `${encoded}.${sign(scope, "transaction-cursor-v1", encoded)}`
+      : null,
+    truncated: end < result.transactions.length,
   };
 }
 
