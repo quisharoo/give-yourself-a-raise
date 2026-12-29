@@ -92,3 +92,90 @@ test("a failed later provider page throws rather than returning earlier rows as 
   context.mock.method(globalThis, "fetch", async () => ++count === 1 ? Response.json({ transactions: [{ entry_reference: "private" }], continuation_key: "next" }) : Response.json({ error: "ASPSP_ERROR" }, { status: 502 }));
   await assert.rejects(getAllAccountTransactions("private-account")); assert.equal(count, 2);
 });
+
+test("malformed provider pages cannot masquerade as complete history", async (context) => {
+  syntheticCredentials(context);
+  const responses = [
+    null, { transactions: "not rows" }, { transactions: [], continuation_key: 0 },
+  ];
+  context.mock.method(globalThis, "fetch", async () => Response.json(responses.shift()));
+  while (responses.length) {
+    await assert.rejects(getAllAccountTransactions("example"), {
+      name: "EnableBankingError", status: 502,
+    });
+  }
+});
+
+test("a single large page does not depend on the engine argument limit", async (context) => {
+  syntheticCredentials(context);
+  const transactions = Array(150_000).fill({});
+  context.mock.method(globalThis, "fetch", async () => Response.json({ transactions }));
+  assert.equal((await getAllAccountTransactions("example")).length, transactions.length);
+});
+
+test("paging preserves opaque continuation keys, strategy and PSU headers", async (context) => {
+  syntheticCredentials(context);
+  const key = "a+b=/ %?&";
+  let calls = 0;
+  context.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    const params = new URL(input).searchParams;
+    assert.equal(params.get("strategy"), "longest");
+    assert.equal(params.get("continuation_key"), calls++ === 0 ? null : key);
+    assert.equal(new Headers(init.headers).get("Psu-Accept-Language"), "en");
+    assert.equal(init.cache, "no-store");
+    return Response.json({ transactions: [], continuation_key: calls === 1 ? key : null });
+  });
+  await getAllAccountTransactions("example", { strategy: "longest" }, { "Psu-Accept-Language": "en" });
+  assert.equal(calls, 2);
+});
+
+test("PSU headers forward the first client address and exclude app credentials", async () => {
+  const { extractPsuHeaders } = await import("./client");
+  assert.deepEqual(extractPsuHeaders(new Headers({
+    "x-forwarded-for": "192.0.2.1, 192.0.2.2",
+    "x-real-ip": "192.0.2.3",
+    "user-agent": "example",
+    authorization: "private",
+    cookie: "private",
+  })), { "Psu-Ip-Address": "192.0.2.1", "Psu-User-Agent": "example" });
+});
+
+test("overview associates mixed account references with the right balances and rows", async (context) => {
+  syntheticCredentials(context);
+  const { getSessionOverview } = await import("./client");
+  context.mock.method(globalThis, "fetch", async (input: string) => {
+    const [, resource, id, type] = new URL(input).pathname.split("/");
+    if (resource === "sessions") {
+      return Response.json({ accounts: ["first", { uid: "second", name: "Savings" }] });
+    }
+    return Response.json({ [type]: [{ name: id }] });
+  });
+  const { accounts } = await getSessionOverview("example");
+  assert.deepEqual(accounts.map(({ accountId, name }) => [accountId, name]), [
+    ["first", undefined], ["second", "Savings"],
+  ]);
+  for (const account of accounts) {
+    assert.deepEqual(account.balances, [{ name: account.accountId }]);
+    assert.deepEqual(account.transactions, [{ name: account.accountId }]);
+  }
+});
+
+test("consent request forwards the selected bank, account type and callback unchanged", async (context) => {
+  syntheticCredentials(context);
+  const { startAuthorization } = await import("./client");
+  const aspsp = { country: "ES", name: "A & B" };
+  const redirectUrl = "https://app.example/callback";
+  const validUntil = "2026-05-01T12:00:00Z";
+  context.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.equal(new URL(input).pathname, "/auth");
+    assert.equal(init.method, "POST");
+    assert.equal(new Headers(init.headers).get("Content-Type"), "application/json");
+    assert.deepEqual(JSON.parse(String(init.body)), {
+      access: { valid_until: validUntil }, aspsp, psu_type: "business",
+      redirect_url: redirectUrl, state: "example",
+    });
+    return Response.json({ url: "https://bank.example" });
+  });
+  const result = await startAuthorization({ aspsp, psuType: "business", redirectUrl, state: "example", validUntil });
+  assert.equal(result.url, "https://bank.example");
+});

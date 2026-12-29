@@ -33,6 +33,17 @@ a {
   text-decoration: none;
 }
 
+a:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.backlinks a,
+.footer-card a {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
 a:hover {
   text-decoration: underline;
 }
@@ -40,6 +51,7 @@ a:hover {
 .shell {
   width: min(1100px, calc(100% - 32px));
   margin: 0 auto;
+  overflow-wrap: anywhere;
   padding: 48px 0 64px;
 }
 

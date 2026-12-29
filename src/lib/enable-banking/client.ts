@@ -1,3 +1,4 @@
+import { filterBanks } from "./directory";
 import { randomUUID, sign } from "node:crypto";
 import { enableBankingAccountDetailsSchema } from "./types";
 import { readFileSync } from "node:fs";
@@ -175,14 +176,7 @@ export async function listAspsps(country: string): Promise<EnableBankingAspsp[]>
 }
 
 export async function findAspsps(country: string, query?: string): Promise<EnableBankingAspsp[]> {
-  const aspsps = await listAspsps(country);
-  const normalizedQuery = query?.trim().toLowerCase();
-
-  if (!normalizedQuery) {
-    return aspsps;
-  }
-
-  return aspsps.filter((aspsp) => aspsp.name.toLowerCase().includes(normalizedQuery));
+  return filterBanks(await listAspsps(country), query);
 }
 
 export async function startAuthorization({
@@ -273,12 +267,19 @@ export async function getAccountTransactions(
 
   const suffix = params.size > 0 ? `?${params.toString()}` : "";
 
-  return enableBankingRequest<EnableBankingTransactionsResponse>(
+  const page = await enableBankingRequest<EnableBankingTransactionsResponse>(
     `/accounts/${accountId}/transactions${suffix}`,
     {
       headers: psuHeaders,
     },
   );
+  if (!Array.isArray(page?.transactions)) {
+    throw new EnableBankingError("Invalid bank transaction page.", 502);
+  }
+  if (page.continuation_key != null && typeof page.continuation_key !== "string") {
+    throw new EnableBankingError("Invalid bank paging key.", 502);
+  }
+  return page;
 }
 
 export async function getAllAccountTransactions(
@@ -300,7 +301,8 @@ export async function getAllAccountTransactions(
       psuHeaders,
     );
 
-    transactions.push(...page.transactions);
+    // A large provider page can exceed the JS argument limit for push(...rows).
+    for (const row of page.transactions) transactions.push(row);
     continuationKey = page.continuation_key ?? undefined;
     if (continuationKey) {
       if (seenKeys.has(continuationKey)) {
@@ -337,7 +339,7 @@ export async function getSessionOverview(
   };
 }
 
-function normalizeAccountReferences(
+export function normalizeAccountReferences(
   accounts: EnableBankingSession["accounts"],
 ): EnableBankingSessionAccountReference[] {
   return accounts.map((account) => {

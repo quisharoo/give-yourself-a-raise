@@ -1,3 +1,4 @@
+import { dateRange, defaultDateRange } from "@/lib/banking/dates";
 import { stableRef } from "@/lib/transactions-identity";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
@@ -127,28 +128,6 @@ export function selectAccounts(
     selected.add(matches[0].uid);
   }
   return accounts.filter((account) => refs.length === 0 || selected.has(account.uid));
-}
-
-export function dateRange(dateFrom: string, dateTo: string) {
-  if (!validCalendarDate(dateFrom) || !validCalendarDate(dateTo))
-    throw new TransactionInputError(
-      "Dates must be real calendar dates in YYYY-MM-DD format.",
-    );
-  const days = (Date.parse(dateTo) - Date.parse(dateFrom)) / 86400000;
-  if (days < 0)
-    throw new TransactionInputError("date_from must be on or before date_to.");
-  if (days > 366)
-    throw new TransactionInputError(
-      "A bank-data request cannot span more than 366 days.",
-    );
-  return { dateFrom, dateTo, windowDays: Math.max(1, days) };
-}
-
-export function defaultDateRange(days: number, now = Date.now()) {
-  return {
-    date_from: new Date(now - days * 86400000).toISOString().slice(0, 10),
-    date_to: new Date(now).toISOString().slice(0, 10),
-  };
 }
 
 function filterAmount(value: string | number | undefined): string | null {

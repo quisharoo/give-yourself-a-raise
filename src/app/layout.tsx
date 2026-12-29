@@ -16,7 +16,7 @@ const manrope = Manrope({
 });
 
 export const metadata: Metadata = {
-  title: "Give Yourself a Raise",
+  title: { default: "Give Yourself a Raise", template: "%s | Give Yourself a Raise" },
   description:
     "Diagnosis-first spending analysis for finding the few discretionary levers worth cutting.",
 };

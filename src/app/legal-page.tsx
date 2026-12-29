@@ -1,7 +1,17 @@
 import Link from "next/link";
 import { Fragment } from "react";
 
-import type { LegalDocument } from "@/lib/legal/documents";
+import { LEGAL_DOCUMENTS, type LegalDocument } from "@/lib/legal/documents";
+
+export function LegalLinks({ current }: { current?: LegalDocument["slug"] }) {
+  return (
+    <nav aria-label="Legal" className="flex flex-wrap gap-4 text-sm">
+      {LEGAL_DOCUMENTS.filter(({ slug }) => slug !== current).map(({ slug, title }) => (
+        <Link key={slug} className="underline" href={`/${slug}`}>{title}</Link>
+      ))}
+    </nav>
+  );
+}
 
 export function LegalPage({ document }: { document: LegalDocument }) {
   return (
@@ -18,7 +28,8 @@ export function LegalPage({ document }: { document: LegalDocument }) {
             <p>{section.body}</p>
           </Fragment>
         ))}
-        <p><Link className="underline" href="/">Return to the app</Link></p>
+        <LegalLinks current={document.slug} />
+        <p><Link className="underline" href="/" prefetch={false}>Return to the app</Link></p>
       </article>
     </main>
   );

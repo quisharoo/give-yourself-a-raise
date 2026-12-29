@@ -5,7 +5,9 @@ import { getWebUserSubject } from "@/lib/auth/web-user";
 import { getBankConnection } from "@/lib/connections/store";
 import { getClassificationSnapshot } from "@/lib/analysis/rule-store";
 import { observeAccountTransactionIdentities } from "@/lib/analysis/identity-observation";
-import { accountRef, dateRange } from "@/lib/mcp/transaction-query";
+import { dashboardDates, dateRange } from "@/lib/banking/dates";
+import { TransactionInputError } from "@/lib/transactions";
+import { accountRef } from "@/lib/mcp/transaction-query";
 import { analyzeSpending } from "@/lib/analysis/engine";
 import {
   EnableBankingError,
@@ -14,7 +16,7 @@ import {
   getAccountDetails,
   hasEnableBankingConfig,
 } from "@/lib/enable-banking/client";
-import { bankAccountScope } from "@/lib/banking/reader";
+import { bankAccountScope, safeBankFailure } from "@/lib/banking/reader";
 import { resolveSessionAccounts } from "@/lib/transactions-identity";
 import { writeEnableBankingCapture } from "@/lib/enable-banking/local-capture";
 
@@ -40,14 +42,15 @@ export async function GET(request: NextRequest) {
     }
     const sessionId = connection.sessionId;
 
-    const dateFrom =
-      request.nextUrl.searchParams.get("dateFrom")?.trim() ??
-      new Date(Date.now() - 1000 * 60 * 60 * 24 * 90)
-        .toISOString()
-        .slice(0, 10);
-    const dateTo =
-      request.nextUrl.searchParams.get("dateTo")?.trim() ??
-      new Date().toISOString().slice(0, 10);
+    const { dateFrom, dateTo } = dashboardDates(request.nextUrl.searchParams);
+    let range;
+    try {
+      range = dateRange(dateFrom, dateTo);
+    } catch (error) {
+      if (!(error instanceof TransactionInputError)) throw error;
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    const psuHeaders = extractPsuHeaders(request.headers);
 
     const overview = await getSessionOverview(
       sessionId,
@@ -56,7 +59,7 @@ export async function GET(request: NextRequest) {
         dateTo,
         strategy: "default",
       },
-      extractPsuHeaders(request.headers),
+      psuHeaders,
     );
 
     const resolved = resolveSessionAccounts(
@@ -65,7 +68,7 @@ export async function GET(request: NextRequest) {
       connection.country,
       await Promise.all(
         overview.accounts.map((account) =>
-          getAccountDetails(account.accountId, extractPsuHeaders(request.headers))
+          getAccountDetails(account.accountId, psuHeaders)
             .then((raw) => ({ raw }))
             .catch(() => "unavailable" as const),
         ),
@@ -78,7 +81,6 @@ export async function GET(request: NextRequest) {
       account.classificationAccountRef = accountRef(scope, account.accountId);
       account.classificationAccountAliases = scope.accountAliases[account.accountId];
     });
-    const range = dateRange(dateFrom, dateTo);
     const rules = await getClassificationSnapshot(subject);
     await observeAccountTransactionIdentities(overview.accounts, rules);
     const analysis = analyzeSpending(overview.accounts, {
@@ -113,7 +115,7 @@ export async function GET(request: NextRequest) {
     if (error instanceof EnableBankingError) {
       return NextResponse.json(
         {
-          error: "Unable to read the bank connection. Please try again.",
+          error: safeBankFailure(error).message,
         },
         { status: error.status ?? 500 },
       );

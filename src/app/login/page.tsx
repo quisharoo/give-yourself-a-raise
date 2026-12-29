@@ -1,5 +1,8 @@
+import { LegalLinks } from "@/app/legal-page";
 import { getSafeNextPath } from "@/lib/auth/paths";
 import { getWebAuthMode } from "@/lib/auth/clerk";
+
+export const metadata = { title: "Sign in", robots: { index: false } };
 
 type LoginSearchParams = Promise<{
   error?: string | string[];
@@ -24,7 +27,7 @@ export default async function LoginPage({
         <div className="space-y-3">
           <p className="eyebrow">Private Access</p>
           <h1 className="max-w-xl text-3xl font-semibold tracking-[-0.05em] text-[var(--foreground)] sm:text-4xl">
-            Sign in before running the bank connection flow
+            Sign in to Give Yourself a Raise
           </h1>
           <p className="max-w-2xl text-sm leading-6 text-[var(--muted)]">
             Sign in to access your private bank connection. For Revolut credit-card access, start
@@ -39,37 +42,36 @@ export default async function LoginPage({
         ) : null}
 
         {!clerkConfigured && !isConfigured ? (
-          <div className="callout callout-warning">
+          <div className="callout callout-warning" role="alert">
             Sign-in is unavailable on this deployment.
           </div>
         ) : null}
 
-        {error === "invalid" ? (
-          <div className="callout callout-danger">Password not recognised.</div>
+        {isConfigured && error === "invalid" ? (
+          <div id="password-error" className="callout callout-danger" role="alert">Password not recognised. Try again.</div>
         ) : null}
 
-        {error === "config" ? (
-          <div className="callout callout-warning">Login is not configured on this deployment.</div>
-        ) : null}
-
-        {!clerkConfigured ? <form action="/api/auth/login" className="grid gap-4" method="post">
+        {isConfigured ? <form action="/api/auth/login" className="grid gap-4" method="post">
           <input name="next" type="hidden" value={next} />
 
           <label className="grid gap-2 text-sm font-semibold text-[var(--foreground)]">
             Access password
             <input
               autoComplete="current-password"
-              className="target-input"
+              className="password-input"
+              aria-invalid={error === "invalid"}
+              aria-describedby={error === "invalid" ? "password-error" : undefined}
               name="password"
               required
               type="password"
             />
           </label>
 
-          <button className="button button-primary w-full sm:w-fit" disabled={!isConfigured} type="submit">
+          <button className="button button-primary w-full sm:w-fit" type="submit">
             Enter app
           </button>
         </form> : null}
+        <LegalLinks />
       </section>
     </main>
   );

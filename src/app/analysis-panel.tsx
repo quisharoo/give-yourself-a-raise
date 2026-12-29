@@ -1,18 +1,19 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
-import { sampleSpendingAnalysisFixture } from "@/lib/analysis/fixtures";
 import {
-  getActionCountToHitTarget,
+  cashPresets, cashTarget, formatGeneratedAt, formatPercent, parseTarget,
+  recoveryPlan, targetBounds, type TargetMode,
   getDominantCurrency,
   getFilteredTransactionShare,
 } from "@/lib/analysis/presentation";
 import type { HabitMerchant, SpendingAnalysis, SubscriptionAuditItem } from "@/lib/analysis/types";
-import type { EnableBankingAspsp, EnableBankingPsuType } from "@/lib/enable-banking/types";
+import { BankPicker, type BankCountry } from "./bank-picker";
 
 type AnalysisState =
   | { status: "loading" }
+  | { status: "signed-out" }
   | { status: "missing"; message: string }
   | { status: "error"; message: string }
   | { status: "ready"; analysis: SpendingAnalysis; source: "fixture" | "live" };
@@ -25,10 +26,8 @@ type RecurringRow = {
   pattern: "habit" | "subscription";
 };
 
-type BankCountry = {
-  code: string;
-  label: string;
-};
+// A change of origin always navigates to a new document.
+const subscribeOrigin = () => () => {};
 
 export function AnalysisPanel({
   bankCountries,
@@ -48,86 +47,51 @@ export function AnalysisPanel({
       ? { status: "ready", analysis: initialAnalysis, source: initialSource }
       : { status: "loading" },
   );
-  const [browserOrigin] = useState<string | null>(() =>
-    typeof window === "undefined" ? null : window.location.origin,
-  );
-  const [browserHostname] = useState<string | null>(() =>
-    typeof window === "undefined" ? null : window.location.hostname,
-  );
+  // The server cannot know the browser origin behind a proxy. Hydrate its
+  // markup before displaying a mismatch warning.
+  const browserOrigin = useSyncExternalStore(subscribeOrigin, () => window.location.origin, () => null);
 
   useEffect(() => {
-    if (initialAnalysis && initialSource) {
-      return;
-    }
-
-    let cancelled = false;
-    const shouldUseFixtureFallback =
-      process.env.NODE_ENV !== "production" || isLocalDevelopmentHost(browserHostname);
-
+    if (initialAnalysis && initialSource) return;
+    const controller = new AbortController();
     async function loadAnalysis() {
       try {
         const response = await fetch("/api/enable-banking/analysis", {
           cache: "no-store",
           credentials: "include",
+          signal: controller.signal,
         });
-        const data = (await response.json()) as SpendingAnalysis | { error?: string };
-
-        if (cancelled) {
+        if (controller.signal.aborted) return;
+        if (response.redirected && new URL(response.url).pathname === "/login") {
+          setState({ status: "signed-out" });
           return;
         }
-
+        const data = await response.json();
+        if (controller.signal.aborted) return;
         if (!response.ok) {
-          const message =
-            "error" in data && typeof data.error === "string"
-              ? data.error
-              : "Unable to load the action brief.";
-
-          if (shouldUseFixtureFallback && (response.status === 404 || response.status === 503)) {
-            setState({
-              status: "ready",
-              analysis: sampleSpendingAnalysisFixture,
-              source: "fixture",
-            });
-            return;
-          }
-
-          if (response.status === 404) {
-            setState({ status: "missing", message });
-            return;
-          }
-
-          setState({ status: "error", message });
+          const message = typeof data?.error === "string" ? data.error : "Unable to load the spending brief.";
+          setState({ status: response.status === 404 ? "missing" : "error", message });
           return;
         }
-
-        setState({ status: "ready", analysis: data as SpendingAnalysis, source: "live" });
-      } catch (error) {
-        if (cancelled) {
-          return;
+        setState({ status: "ready", analysis: data, source: "live" });
+      } catch {
+        if (!controller.signal.aborted) {
+          setState({ status: "error", message: "Check your connection and try again." });
         }
-
-        if (shouldUseFixtureFallback) {
-          setState({
-            status: "ready",
-            analysis: sampleSpendingAnalysisFixture,
-            source: "fixture",
-          });
-          return;
-        }
-
-        setState({
-          status: "error",
-          message: error instanceof Error ? error.message : "Unable to load the action brief.",
-        });
       }
     }
-
     void loadAnalysis();
+    return () => controller.abort();
+  }, [initialAnalysis, initialSource]);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [browserHostname, initialAnalysis, initialSource]);
+  if (state.status === "signed-out") {
+    return (
+      <section className="shell-panel space-y-3">
+        <h1>Your session has ended.</h1>
+        <a className="button button-primary" href="/login">Sign in again</a>
+      </section>
+    );
+  }
 
   const originMismatch =
     Boolean(expectedOrigin) &&
@@ -267,7 +231,8 @@ function LandingExperience({
 
 function LoadingExperience() {
   return (
-    <section className="app-stack">
+    <section className="app-stack" aria-busy="true">
+      <p className="sr-only" role="status">Loading your spending brief…</p>
       <section className="hero-grid">
         <article className="shell-panel thesis-hero">
           <div className="hero-copy">
@@ -336,8 +301,11 @@ function ErrorExperience({
       <article className="shell-panel error-stage">
         <div className="hero-copy">
           <p className="eyebrow">Analysis unavailable</p>
-          <h2 className="hero-title hero-title-compact">The spending brief could not be built.</h2>
-          <p className="hero-body">{message}</p>
+          <h1 className="hero-title hero-title-compact">The spending brief could not be built.</h1>
+          <p className="hero-body" role="alert">{message}</p>
+          <button type="button" className="button button-secondary" onClick={() => window.location.reload()}>
+            Retry analysis
+          </button>
         </div>
 
         <BankPicker
@@ -364,29 +332,39 @@ function ReadyAnalysis({
   originMismatch: boolean;
   source: "fixture" | "live";
 }) {
-  const baseline = analysis.baseline;
+  const baseline = analysis.baseline?.discretionaryMonthlySpend ? analysis.baseline : null;
   const dominantCurrency = getDominantCurrency(analysis);
   const filteredShare = getFilteredTransactionShare(analysis.debugCounts);
   const recurringRows = useMemo(
     () => buildRecurringRows(analysis.habitMerchants, analysis.subscriptions, dominantCurrency),
     [analysis.habitMerchants, analysis.subscriptions, dominantCurrency],
   );
-  const defaultTargetPercentage = baseline ? Math.round(baseline.targetPercentage * 100) : 10;
-  const defaultTargetAmount = baseline ? Math.round(baseline.raiseTarget) : 250;
-  const [targetMode, setTargetMode] = useState<"amount" | "percentage">("percentage");
-  const [targetPercentage, setTargetPercentage] = useState(defaultTargetPercentage);
-  const [targetAmount, setTargetAmount] = useState(defaultTargetAmount);
+  const defaultCash = cashTarget(baseline?.raiseTarget ?? 0);
+  const [targetMode, setTargetMode] = useState<TargetMode>("percentage");
+  const [targets, setTargets] = useState({
+    percentage: Math.round((baseline?.targetPercentage ?? 0) * 100),
+    amount: defaultCash,
+  });
+  const [draft, setDraft] = useState<string | null>(null);
+  const active = targets[targetMode];
+  const invalid = draft !== null && parseTarget(draft, targetMode) === null;
+  const { min, max } = targetBounds[targetMode];
+  const percentAmount = Math.round(((baseline?.discretionaryMonthlySpend ?? 0) * targets.percentage) / 100);
+  const minimumApplies = targetMode === "percentage" && percentAmount < targetBounds.amount.min;
+  const activeTargetAmount = !baseline ? 0 : targetMode === "amount"
+    ? targets.amount
+    : Math.max(targetBounds.amount.min, percentAmount);
 
-  const activeTargetAmount = baseline
-    ? targetMode === "percentage"
-      ? Math.max(25, roundCurrency((baseline.discretionaryMonthlySpend * targetPercentage) / 100))
-      : Math.max(25, roundCurrency(targetAmount))
-    : 0;
-  const activeTargetPercentage = baseline
-    ? targetMode === "amount"
-      ? Math.max(1, Math.round((activeTargetAmount / baseline.discretionaryMonthlySpend) * 100))
-      : Math.max(1, targetPercentage)
-    : 0;
+  function chooseTarget(value: number) {
+    setTargets({ ...targets, [targetMode]: value });
+    setDraft(null);
+  }
+
+  function switchMode(mode: TargetMode) {
+    setDraft(null);
+    setTargetMode(mode);
+  }
+
   const retargetedLevers = baseline
     ? analysis.topLevers.map((lever) => ({
         ...lever,
@@ -395,18 +373,8 @@ function ReadyAnalysis({
     : analysis.topLevers;
   const primaryLever = retargetedLevers[0];
   const secondaryLevers = retargetedLevers.slice(1, 5);
-  const totalRecoverable = retargetedLevers.reduce(
-    (total, lever) => total + lever.estimatedHalfCutImpact,
-    0,
-  );
-  const totalCoverage = activeTargetAmount
-    ? Math.min(1, totalRecoverable / activeTargetAmount)
-    : 0;
-  const actionCountToHitTarget = getActionCountToHitTarget(retargetedLevers, activeTargetAmount);
-  const targetPresets =
-    targetMode === "percentage"
-      ? [5, 10, 15]
-      : [0.5, 1, 1.5].map((multiplier) => roundCurrency(defaultTargetAmount * multiplier));
+  const plan = recoveryPlan(retargetedLevers, activeTargetAmount);
+  const targetPresets = targetMode === "percentage" ? [5, 10, 15] : cashPresets(defaultCash);
 
   return (
     <section className="app-stack">
@@ -420,7 +388,7 @@ function ReadyAnalysis({
 
       {source === "fixture" ? (
         <section className="callout callout-neutral">
-          Sample mode is active because there is no live bank session in this environment yet.
+          Sample mode uses synthetic data. No bank account is connected.
         </section>
       ) : null}
 
@@ -437,33 +405,34 @@ function ReadyAnalysis({
             </div>
 
             <p className="eyebrow">Monthly raise target</p>
-            <h1 className="hero-title hero-title-live">
-              {formatCurrency(activeTargetAmount, baseline?.currency ?? dominantCurrency)}
+            <h1 className="hero-title hero-title-live" aria-live="polite" aria-atomic="true">
+              <span className="sr-only">Monthly raise target </span>
+              {baseline ? formatCurrency(activeTargetAmount, baseline.currency) : "Unavailable"}
             </h1>
             <p className="hero-body">
               {primaryLever && baseline
-                ? `${primaryLever.label} is the clearest place to start. The current top levers cover ${formatPercent(
-                    totalCoverage,
-                  )} of the target without leaning on housing, utilities, or money movement.`
-                : "The current session is present, but it does not yet contain a strong enough discretionary signal to rank a confident starting move."}
+                ? `${primaryLever.label} is the clearest place to start. Halving spending across these categories could cover ${formatPercent(
+                    plan.coverage,
+                  )} of the target.`
+                : "There is too little discretionary spending evidence to recommend a starting point."}
             </p>
           </div>
 
           {baseline ? (
             <div className="brief-control-row">
-              <div className="target-mode-strip">
+              <div className="target-mode-strip" role="group" aria-label="Target unit">
                 <button
                   className="target-mode-button"
-                  data-active={targetMode === "percentage"}
-                  onClick={() => setTargetMode("percentage")}
+                  aria-pressed={targetMode === "percentage"}
+                  onClick={() => switchMode("percentage")}
                   type="button"
                 >
                   Percent
                 </button>
                 <button
                   className="target-mode-button"
-                  data-active={targetMode === "amount"}
-                  onClick={() => setTargetMode("amount")}
+                  aria-pressed={targetMode === "amount"}
+                  onClick={() => switchMode("amount")}
                   type="button"
                 >
                   Cash
@@ -471,67 +440,50 @@ function ReadyAnalysis({
               </div>
 
               <label className="target-field">
-                <span className="sr-only">
-                  {targetMode === "percentage" ? "Percent target" : "Cash target"}
-                </span>
-                <div className="target-input-wrap">
-                  <span className="target-prefix">
+                <span className="target-input-wrap">
+                  <span className="target-prefix" aria-hidden="true">
                     {targetMode === "percentage" ? "%" : baseline.currency}
                   </span>
                   <input
-                    aria-label={targetMode === "percentage" ? "Percent target" : "Cash target"}
+                    aria-label={targetMode === "percentage" ? "Percent target" : `Cash target in ${baseline.currency}`}
+                    aria-invalid={invalid}
+                    aria-describedby="target-hint"
                     className="target-input"
-                    inputMode="decimal"
+                    inputMode="numeric"
                     onChange={(event) => {
-                      const parsed = Number(event.target.value.replace(/[^\d.]/g, ""));
-
-                      if (!Number.isFinite(parsed)) {
-                        return;
-                      }
-
-                      if (targetMode === "percentage") {
-                        setTargetPercentage(clamp(Math.round(parsed), 1, 50));
-                        return;
-                      }
-
-                      setTargetAmount(clamp(roundCurrency(parsed), 25, 5000));
+                      const next = event.target.value;
+                      setDraft(next);
+                      const value = parseTarget(next, targetMode);
+                      if (value !== null) setTargets({ ...targets, [targetMode]: value });
+                    }}
+                    onBlur={() => { if (!invalid) setDraft(null); }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") setDraft(null);
                     }}
                     type="text"
-                    value={
-                      targetMode === "percentage"
-                        ? String(activeTargetPercentage)
-                        : String(activeTargetAmount)
-                    }
+                    value={draft ?? active}
                   />
-                </div>
+                </span>
               </label>
 
-              <div className="target-preset-row">
+              <div className="target-preset-row" role="group" aria-label="Target presets">
                 {targetPresets.map((preset) => (
                   <button
                     key={preset}
                     className="target-preset"
-                    data-active={
-                      targetMode === "percentage"
-                        ? preset === activeTargetPercentage
-                        : preset === activeTargetAmount
-                    }
-                    onClick={() => {
-                      if (targetMode === "percentage") {
-                        setTargetPercentage(preset);
-                        return;
-                      }
-
-                      setTargetAmount(preset);
-                    }}
+                    aria-pressed={!invalid && active === preset}
+                    onClick={() => chooseTarget(preset)}
                     type="button"
                   >
-                    {targetMode === "percentage"
-                      ? `${preset}%`
-                      : formatCurrency(preset, baseline.currency)}
+                    {targetMode === "percentage" ? `${preset}%` : formatCurrency(preset, baseline.currency)}
                   </button>
                 ))}
               </div>
+              <p id="target-hint" className="dashboard-inline-note col-span-full" role="status">
+                Enter a whole number from {min} to {max}.
+                {invalid && " Showing the last valid target. Press Escape to restore it."}
+                {minimumApplies && ` Minimum target of ${formatCurrency(targetBounds.amount.min, baseline.currency)} applies.`}
+              </p>
             </div>
           ) : null}
         </article>
@@ -545,18 +497,20 @@ function ReadyAnalysis({
           </div>
           <div className="rail-stat">
             <p className="eyebrow">Actions to hit target</p>
-            <p className="rail-value">{actionCountToHitTarget || "—"}</p>
+            <p className="rail-value">{plan.actions || (primaryLever && baseline ? "Out of reach" : "—")}</p>
           </div>
           <div className="rail-stat">
-            <p className="eyebrow">Filtered before ranking</p>
+            <p className="eyebrow">Booked rows excluded for transfers, fixed costs or one-offs</p>
             <p className="rail-value">{formatPercent(filteredShare)}</p>
           </div>
           <div className="rail-section rail-section-tinted">
-            <p className="eyebrow">Current stack</p>
+            <p className="eyebrow">Estimated monthly savings</p>
             <p className="rail-copy">
-              {retargetedLevers.length > 0
-                ? `${retargetedLevers.length} ranked levers survived the model boundaries in ${dominantCurrency}.`
-                : `No ranked levers surfaced in ${dominantCurrency} yet.`}
+              {primaryLever && baseline
+                ? `Halving spending in the ranked categories could free up ${formatCurrency(plan.total, dominantCurrency)} each month.`
+                : "There are no ranked categories to estimate savings from yet."}
+              {primaryLever && baseline && plan.remaining > 0 &&
+                ` That leaves ${formatCurrency(plan.remaining, dominantCurrency)} to reach your target.`}
             </p>
           </div>
         </aside>
@@ -575,8 +529,8 @@ function ReadyAnalysis({
                   </p>
                 </div>
                 <p className="hero-body">
-                  {formatCurrency(primaryLever.monthlySpend, baseline.currency)} each month. Covers{" "}
-                  {formatPercent(primaryLever.targetCoverage)} of the current target. Merchant examples:{" "}
+                  {formatCurrency(primaryLever.monthlySpend, baseline.currency)} each month. Halving this could cover{" "}
+                  {formatPercent(primaryLever.targetCoverage)} of the current target. Classification confidence is {primaryLever.confidence}. Examples include{" "}
                   {primaryLever.merchantExamples.join(", ")}.
                 </p>
               </>
@@ -591,9 +545,9 @@ function ReadyAnalysis({
 
         <section className="action-stack">
           <div className="section-heading">
-            <p className="eyebrow">Follow-up actions</p>
+            <h2 className="eyebrow">Follow-up actions</h2>
             <p className="section-copy">
-              Ranked by realistic monthly recovery, not by forcing every transaction into a budgeting ritual.
+              Ranked by monthly spending and how much control you have over it. Amounts show the estimated savings from a 50% cut.
             </p>
           </div>
 
@@ -608,7 +562,7 @@ function ReadyAnalysis({
                 <div className="action-row-copy">
                   <h3 className="action-row-title">{lever.label}</h3>
                   <p className="action-row-body">
-                    {formatCurrency(lever.monthlySpend, baseline.currency)} each month. Examples:{" "}
+                    {formatCurrency(lever.monthlySpend, baseline.currency)} each month. Classification confidence is {lever.confidence}. Examples include{" "}
                     {lever.merchantExamples.join(", ")}.
                   </p>
                 </div>
@@ -616,7 +570,7 @@ function ReadyAnalysis({
                   <p className="action-row-amount">
                     {formatCurrency(lever.estimatedHalfCutImpact, baseline.currency)}
                   </p>
-                  <p className="action-row-coverage">{formatPercent(lever.targetCoverage)}</p>
+                  <p className="action-row-coverage">{formatPercent(lever.targetCoverage)} of target</p>
                 </div>
               </article>
             ))
@@ -628,7 +582,7 @@ function ReadyAnalysis({
         <article className="shell-panel proof-panel proof-panel-wide">
           <div className="section-heading">
             <p className="eyebrow">Model boundaries</p>
-            <h3 className="proof-title">What the brief refuses to count as advice.</h3>
+            <h2 className="proof-title">What stays out of the ranking</h2>
           </div>
 
           <div className="boundary-grid">
@@ -645,15 +599,15 @@ function ReadyAnalysis({
               value={String(analysis.debugCounts.excludedOneOffTransactions)}
             />
             <BoundaryStat
-              label="Ambiguous groups"
-              value={String(analysis.uncertainSpend.length)}
+              label="Uncertain transactions"
+              value={String(analysis.debugCounts.uncertainTransactions)}
             />
           </div>
 
           <div className="proof-columns">
             <CompactList
               emptyMessage="No fixed-cost context detected in the primary currency."
-              items={analysis.fixedCostContext.slice(0, 4).map((item) => ({
+              items={analysis.fixedCostContext.map((item) => ({
                 key: item.categoryKey,
                 label: item.label,
                 value: formatCurrency(item.monthlySpend, dominantCurrency),
@@ -664,8 +618,8 @@ function ReadyAnalysis({
 
             <article className="proof-note">
               <p className="proof-note-text">
-                The app is opinionated on purpose: balances can move for reasons that have nothing to do with
-                lifestyle pressure. That is why transfers and fixed obligations are visible but unranked.
+                {analysis.estimate ?? "Monthly estimates use the sample transactions shown in this example."}
+                {" "}Transfers and fixed costs stay outside the discretionary baseline.
               </p>
             </article>
           </div>
@@ -674,22 +628,22 @@ function ReadyAnalysis({
         <article className="shell-panel proof-panel">
           <div className="section-heading">
             <p className="eyebrow">Recurring pressure</p>
-            <h3 className="proof-title">Patterns that shaped the recommendation.</h3>
+            <h2 className="proof-title">Estimated monthly costs by merchant</h2>
           </div>
 
           {recurringRows.length === 0 ? (
             <EmptyCopy>No recurring merchant groups were strong enough to surface.</EmptyCopy>
           ) : (
             <div className="recurring-stack">
-              {recurringRows.slice(0, 8).map((row) => (
+              {recurringRows.map((row) => (
                 <article key={row.key} className="recurring-row">
                   <div>
                     <div className="recurring-label-row">
-                      <h4 className="recurring-title">{row.label}</h4>
+                      <h3 className="recurring-title">{row.label}</h3>
                       <span
                         className={`chip ${row.pattern === "subscription" ? "chip-accent" : "chip-quiet"}`}
                       >
-                        {row.pattern === "subscription" ? "subscription" : "habit"}
+                        {row.pattern === "subscription" ? "possible subscription" : "habit"}
                       </span>
                     </div>
                     <p className="recurring-body">{row.detail}</p>
@@ -704,7 +658,7 @@ function ReadyAnalysis({
 
       <section className="proof-grid">
         <ExpandablePanel
-          meta={`${analysis.uncertainSpend.length} groups`}
+          meta={countLabel(analysis.uncertainSpend.length, "group")}
           title="Open questions and uncertainty"
         >
           {analysis.uncertainSpend.length === 0 ? (
@@ -716,7 +670,7 @@ function ReadyAnalysis({
                   key={item.label}
                   detail={item.reason}
                   label={item.label}
-                  meta={`${item.transactionCount} hits`}
+                  meta={countLabel(item.transactionCount, "transaction")}
                   value={formatCurrency(item.monthlySpend, dominantCurrency)}
                 />
               ))}
@@ -725,22 +679,45 @@ function ReadyAnalysis({
         </ExpandablePanel>
 
         <ExpandablePanel
-          meta={`${analysis.accountCount} accounts`}
+          meta={countLabel(analysis.accountCount, "account")}
           title="Connection and evidence"
         >
           <div className="disclosure-stack">
             <DisclosureRow
-              detail="The current analysis payload was generated from the linked bank session."
+              detail={source === "fixture"
+                ? "This example uses synthetic transactions."
+                : "This brief uses data returned by your linked bank."}
               label="Session source"
               meta={source === "fixture" ? "sample" : "live"}
               value={analysis.currencySummary.primaryCurrency ?? "—"}
             />
             <DisclosureRow
-              detail="Reconnect if you want to refresh the output after new transactions post."
-              label="Refresh path"
-              meta="manual reconnect"
-              value="Bank picker"
+              detail="The brief uses booked transactions only. The bank may return a partial history."
+              label="Transactions analysed"
+              meta="booked"
+              value={String(analysis.debugCounts.totalTransactions)}
             />
+            {analysis.debugCounts.excludedNonBookedTransactions !== undefined && (
+              <DisclosureRow
+                detail={`Pending transactions excluded · ${analysis.debugCounts.statusCounts?.PDNG ?? 0}`}
+                label="Non-booked transactions"
+                meta="excluded"
+                value={String(analysis.debugCounts.excludedNonBookedTransactions)}
+              />
+            )}
+            {analysis.currencySummary.otherCurrencies.length > 0 && (
+              <DisclosureRow
+                detail="These currencies are excluded from the monthly baseline. No conversion is applied."
+                label="Other spending currencies"
+                meta="excluded"
+                value={analysis.currencySummary.otherCurrencies.join(", ")}
+              />
+            )}
+            {source === "live" && (
+              <button type="button" className="button button-secondary" onClick={() => window.location.reload()}>
+                Refresh analysis
+              </button>
+            )}
           </div>
         </ExpandablePanel>
       </section>
@@ -748,238 +725,8 @@ function ReadyAnalysis({
   );
 }
 
-function BankPicker({
-  countries,
-  expectedOrigin,
-}: {
-  countries: BankCountry[];
-  expectedOrigin: string | null;
-}) {
-  const [country, setCountry] = useState(countries[0]?.code ?? "IE");
-  const [query, setQuery] = useState("");
-  const [banks, setBanks] = useState<EnableBankingAspsp[]>([]);
-  const [selectedBank, setSelectedBank] = useState<EnableBankingAspsp | null>(null);
-  const [psuType, setPsuType] = useState<EnableBankingPsuType>("personal");
-  const [status, setStatus] = useState<"loading" | "ready" | "empty" | "error">("loading");
-  const [message, setMessage] = useState("Loading supported banks.");
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const searchParams = new URLSearchParams({ country });
-    const trimmedQuery = query.trim();
-
-    if (trimmedQuery) {
-      searchParams.set("query", trimmedQuery);
-    }
-
-    async function loadBanks() {
-      try {
-        const response = await fetch(`/api/enable-banking/aspsps?${searchParams.toString()}`, {
-          cache: "no-store",
-          credentials: "include",
-          signal: controller.signal,
-        });
-        const data = (await response.json()) as {
-          aspsps?: EnableBankingAspsp[];
-          error?: string;
-        };
-
-        if (!response.ok) {
-          setBanks([]);
-          setSelectedBank(null);
-          setStatus("error");
-          setMessage(data.error ?? "Unable to load supported banks.");
-          return;
-        }
-
-        const nextBanks = data.aspsps ?? [];
-        setBanks(nextBanks);
-        setSelectedBank((current) =>
-          current && nextBanks.some((bank) => isSameBank(bank, current)) ? current : null,
-        );
-
-        if (nextBanks.length === 0) {
-          setStatus("empty");
-          setMessage(trimmedQuery ? "No matching banks found." : "No supported banks found for this country.");
-          return;
-        }
-
-        setStatus("ready");
-        setMessage(`${nextBanks.length} supported banks found.`);
-      } catch (error) {
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        setBanks([]);
-        setSelectedBank(null);
-        setStatus("error");
-        setMessage(error instanceof Error ? error.message : "Unable to load supported banks.");
-      }
-    }
-
-    void loadBanks();
-
-    return () => {
-      controller.abort();
-    };
-  }, [country, query]);
-
-  const visibleBanks = banks.slice(0, 8);
-  const selectedPsuTypes = selectedBank ? getPsuTypes(selectedBank) : [];
-  const connectHref = selectedBank
-    ? buildConnectHref(expectedOrigin, selectedBank, psuType)
-    : null;
-
-  return (
-    <div className="bank-picker" aria-label="Bank connection picker">
-      <div className="bank-picker-controls">
-        <label className="bank-field">
-          <span>Country</span>
-          <select
-            className="bank-select"
-            onChange={(event) => {
-              setCountry(event.target.value);
-              setSelectedBank(null);
-              setPsuType("personal");
-              setQuery("");
-              setStatus("loading");
-              setMessage("Loading supported banks.");
-            }}
-            value={country}
-          >
-            {countries.map((option) => (
-              <option key={option.code} value={option.code}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="bank-field bank-field-search">
-          <span>Bank</span>
-          <input
-            className="bank-search"
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setSelectedBank(null);
-              setStatus("loading");
-              setMessage("Loading supported banks.");
-            }}
-            placeholder="Search by bank name"
-            type="search"
-            value={query}
-          />
-        </label>
-      </div>
-
-      <div className="bank-result-list" aria-busy={status === "loading"}>
-        {status === "loading" ? (
-          <BankPickerMessage message={message} />
-        ) : null}
-
-        {status === "error" || status === "empty" ? (
-          <BankPickerMessage message={message} />
-        ) : null}
-
-        {status === "ready"
-          ? visibleBanks.map((bank) => (
-              <button
-                key={`${bank.country}-${bank.name}`}
-                className="bank-result"
-                data-selected={selectedBank ? isSameBank(bank, selectedBank) : false}
-                onClick={() => {
-                  setSelectedBank(bank);
-                  setPsuType(getPsuTypes(bank)[0] ?? "personal");
-                  setQuery(bank.name);
-                }}
-                type="button"
-              >
-                <span className="bank-result-logo" aria-hidden="true">
-                  {bank.name.slice(0, 1).toUpperCase()}
-                </span>
-                <span className="bank-result-copy">
-                  <span className="bank-result-name">{bank.name}</span>
-                  <span className="bank-result-meta">
-                    {bank.country}
-                    {bank.maximum_consent_validity
-                      ? ` · consent up to ${bank.maximum_consent_validity} days`
-                      : ""}
-                    {bank.beta ? " · beta" : ""}
-                  </span>
-                </span>
-              </button>
-            ))
-          : null}
-      </div>
-
-      {selectedPsuTypes.length > 1 ? (
-        <div className="bank-psu-strip" aria-label="Account type">
-          {selectedPsuTypes.map((option) => (
-            <button
-              key={option}
-              className="target-mode-button"
-              data-active={option === psuType}
-              onClick={() => setPsuType(option)}
-              type="button"
-            >
-              {option === "personal" ? "Personal" : "Business"}
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="bank-picker-footer">
-        {connectHref ? (
-          <a className="button button-primary bank-connect-button" href={connectHref}>
-            Connect {selectedBank?.name}
-          </a>
-        ) : (
-          <button className="button button-primary bank-connect-button" disabled type="button">
-            Select a bank
-          </button>
-        )}
-        <p className="bank-picker-note">{message}</p>
-      </div>
-    </div>
-  );
-}
-
-function BankPickerMessage({ message }: { message: string }) {
-  return <p className="bank-picker-empty">{message}</p>;
-}
-
-function isSameBank(left: EnableBankingAspsp, right: EnableBankingAspsp) {
-  return left.country === right.country && left.name === right.name;
-}
-
-function getPsuTypes(bank: EnableBankingAspsp): EnableBankingPsuType[] {
-  const psuTypes = bank.psu_types?.filter(isEnableBankingPsuType) ?? [];
-
-  return psuTypes.length > 0 ? psuTypes : ["personal"];
-}
-
-function isEnableBankingPsuType(value: string): value is EnableBankingPsuType {
-  return value === "personal" || value === "business";
-}
-
-function buildConnectHref(
-  expectedOrigin: string | null,
-  bank: EnableBankingAspsp,
-  psuType: EnableBankingPsuType,
-) {
-  const searchParams = new URLSearchParams({
-    country: bank.country,
-    name: bank.name,
-    psuType,
-  });
-  const path = `/api/enable-banking/connect?${searchParams.toString()}`;
-
-  if (!expectedOrigin) {
-    return path;
-  }
-
-  return new URL(path, expectedOrigin).toString();
+function countLabel(value: number, noun: string) {
+  return `${value} ${noun}${value === 1 ? "" : "s"}`;
 }
 
 function ExpandablePanel({
@@ -995,6 +742,7 @@ function ExpandablePanel({
     <article className="shell-panel proof-panel">
       <details className="brief-details" open>
         <summary className="brief-details-summary">
+          <span className="disclosure-arrow" aria-hidden="true">›</span>
           <span>{title}</span>
           <span className="brief-details-meta">{meta}</span>
         </summary>
@@ -1034,7 +782,7 @@ function DisclosureRow({
     <article className="disclosure-row">
       <div>
         <div className="recurring-label-row">
-          <h4 className="recurring-title">{label}</h4>
+          <p className="recurring-title">{label}</p>
           <span className="chip chip-quiet">{meta}</span>
         </div>
         <p className="recurring-body">{detail}</p>
@@ -1147,50 +895,11 @@ function buildRecurringRows(
     .sort((left, right) => right.monthlySpend - left.monthlySpend);
 }
 
-function isLocalDevelopmentHost(hostname: string | null) {
-  if (!hostname) {
-    return false;
-  }
-
-  return (
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname === "[::1]" ||
-    hostname.endsWith(".local")
-  );
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.min(Math.max(value, min), max);
-}
-
-function roundCurrency(value: number) {
-  return Math.round(value);
-}
-
 function formatCurrency(value: number, currency: string) {
   return new Intl.NumberFormat("en-IE", {
     currency,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
     style: "currency",
   }).format(value);
-}
-
-function formatGeneratedAt(value: string) {
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return "unknown";
-  }
-
-  return new Intl.DateTimeFormat("en-IE", {
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    month: "short",
-  }).format(date);
-}
-
-function formatPercent(value: number) {
-  return `${Math.round(value * 100)}%`;
 }
