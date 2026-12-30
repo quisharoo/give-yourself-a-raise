@@ -148,7 +148,7 @@ export const CHATGPT_TOOLS: ChatGptTool[] = [
   tool(
     "get_connection_status",
     "Check bank consent, seven-day renewal warnings, account types, currencies, references and fetch observations without reading balances or transactions.",
-    {},
+    { contract_only: { type: "boolean", description: "Return only granted tool names, input fields and enum choices without reading bank data." } },
   ),
   tool(
     "get_account_summary",
@@ -297,6 +297,30 @@ export type McpBankDependencies = Omit<
   "getClassificationSnapshot"
 > & { getClassificationSnapshot?: typeof getClassificationSnapshot };
 
+type InputField = { enum?: string[]; items?: InputField; anyOf?: InputField[] };
+type InputObject = { properties?: Record<string, InputField>; anyOf?: InputObject[] };
+
+function toolContract(granted: Tool[]) {
+  const tools: Record<string, string[]> = {};
+  const choices: Record<string, string[]> = {};
+  for (const { name, inputSchema } of granted) {
+    const schema = inputSchema as InputObject;
+    const fields = new Set<string>();
+    for (const branch of [schema, ...schema.anyOf ?? []]) {
+      for (const [key, field] of Object.entries(branch.properties ?? {})) {
+        fields.add(key);
+        const values = [field, ...field.anyOf ?? []].flatMap((f) => f.enum ?? f.items?.enum ?? []);
+        if (values.length) {
+          const path = name + "." + key;
+          choices[path] = [...new Set([...(choices[path] ?? []), ...values])];
+        }
+      }
+    }
+    tools[name] = [...fields].sort();
+  }
+  return { tools, choices };
+}
+
 export function createMcpServer(
   subject: string,
   appBaseUrl: string,
@@ -310,9 +334,8 @@ export function createMcpServer(
   );
 
   const canClassify = MCP_CONSENT_SCOPES.every((scope) => scopes.includes(scope));
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: canClassify ? CHATGPT_TOOLS : CHATGPT_TOOLS.filter((tool) => !CLASSIFICATION_WRITE_TOOLS.has(tool.name)),
-  }));
+  const tools = canClassify ? CHATGPT_TOOLS : CHATGPT_TOOLS.filter((tool) => !CLASSIFICATION_WRITE_TOOLS.has(tool.name));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (!canClassify && CLASSIFICATION_WRITE_TOOLS.has(request.params.name)) {
       onInsufficientScope?.();
@@ -322,6 +345,8 @@ export function createMcpServer(
         appBaseUrl,
       );
     }
+    if (request.params.name === "get_connection_status" && request.params.arguments?.contract_only === true)
+      return toolSuccess({ contract: toolContract(tools) });
     try {
       return await executeTool(
         subject,

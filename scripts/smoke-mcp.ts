@@ -141,6 +141,8 @@ async function main() {
       const security = z.array(z.object({ scopes: z.array(z.string()) })).parse(tool._meta?.securitySchemes);
       assert.deepEqual(security[0].scopes, writing ? ["read:bank_data", "write:classifications"] : ["read:bank_data"]);
     }
+    const discovery = await call("get_connection_status", { contract_only: true });
+    assert.ok(discovery.contract);
     assert.equal(bankReads + connectionReads + ruleReads, 0, "discovery must not read banking state");
 
     const status = await call("get_connection_status");

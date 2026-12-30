@@ -225,6 +225,10 @@ export const OUTPUT_SCHEMAS = {
   set_transaction_override: output(object({ override: nullable(z.toJSONSchema(transactionOverrideSchema, { target: "draft-7" })) })),
   get_connection_status: output({
     anyOf: [
+      object({ contract: object({
+        tools: { type: "object", additionalProperties: array(string) },
+        choices: { type: "object", additionalProperties: array(string) },
+      }) }),
       object({ connected: { const: false }, connect_url: string, message: string }),
       object({
         connected: { const: true }, connected_at: string, consent_expires_at: nullable(string),

@@ -109,6 +109,39 @@ async function call(
   return invoke(deps, "tools/call", { name, arguments: args }, subject);
 }
 
+test("contract discovery must match the granted tools/list without reading bank or stored data", async () => {
+  const dependencies = new Proxy(syntheticBank().dependencies, {
+    get: (_, key) => assert.fail("Discovery accessed " + String(key)),
+  });
+  for (const scopes of [["read:bank_data"], ["read:bank_data", "write:classifications"]]) {
+    const listed = await invoke(dependencies, "tools/list", {}, "owner", scopes);
+    const result = await invoke(dependencies, "tools/call", {
+      name: "get_connection_status", arguments: { contract_only: true },
+    }, "owner", scopes);
+    const contract = z.object({
+      tools: z.record(z.string(), z.array(z.string())),
+      choices: z.record(z.string(), z.array(z.string())),
+    }).parse(content(result).contract);
+    const granted = z.array(z.object({
+      name: z.string(), inputSchema: z.object({
+        properties: z.record(z.string(), z.object({ enum: z.array(z.string()).optional() })).optional(),
+        anyOf: z.array(z.object({ properties: z.record(z.string(), z.unknown()) })).optional(),
+      }),
+    })).parse(listed.tools);
+    assert.deepEqual(Object.keys(contract.tools), granted.map((tool) => tool.name));
+    for (const { name, inputSchema } of granted) {
+      const fields = [inputSchema, ...inputSchema.anyOf ?? []].flatMap((item) => Object.keys(item.properties ?? {}));
+      assert.deepEqual(contract.tools[name], [...new Set(fields)].sort());
+      for (const [key, spec] of Object.entries(inputSchema.properties ?? {})) {
+        if (spec.enum) assert.deepEqual(contract.choices[name + "." + key], spec.enum);
+      }
+    }
+    assert.ok(contract.choices["get_transaction_breakdown.group_by"].length);
+    assert.equal("set_transaction_override.flow_kind" in contract.choices, scopes.length === 2);
+    assert.ok(Object.keys(contract.choices).every((key) => key.split(".")[0] in contract.tools));
+  }
+});
+
 test("real MCP initialize/list/call carries account selection, exact whole-result totals and paging", async () => {
   const { dependencies, calls } = syntheticBank();
   const initialized = await invoke(dependencies, "initialize", {
