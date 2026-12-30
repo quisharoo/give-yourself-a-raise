@@ -92,6 +92,8 @@ Overdue-not-observed requires supported cadence and a fresh, completed request c
 
 ## Tool arguments
 
+`get_connection_status({contract_only: true})` returns only the caller’s granted tool names and sorted input fields in `contract.tools`, plus enum choices keyed by `tool.field` in `contract.choices`. It reads neither stored accounts nor the bank.
+
 `get_connection_status` includes the account references and available account types and currencies without reading balances or transactions. `get_account_summary` accepts selected `account_refs` and reports counts by status and the transaction currencies observed in the requested period. Search, totals, spending summaries, comparisons and recurring reports accept an optional nonempty `account_refs` array. Omit it to include all linked accounts. Unknown references fail before account data is fetched.
 
 `get_connection_status` reads the provider's actual consent expiry and warns within seven days. Expired consent returns a clear reconnect error.
