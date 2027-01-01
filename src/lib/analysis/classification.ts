@@ -8,6 +8,7 @@ import {
   parseDecimal,
 } from "@/lib/transactions";
 import {
+  accountRefSchema,
   stableRef,
   type TransactionIdentity,
 } from "@/lib/transactions-identity";
@@ -87,10 +88,7 @@ export const financialRuleSchema = z
     merchant_key: z.string().trim().min(1).max(200).optional(),
     merchant_text: z.string().trim().min(1).max(200).optional(),
     exact_amount: exactMoneySchema.optional(),
-    account_ref: z
-      .string()
-      .regex(/^acc_[A-Za-z0-9_-]{43}$/)
-      .optional(),
+    account_ref: accountRefSchema.optional(),
     zero_amount: z.boolean().optional(),
     direction: z.enum(["debit", "credit", "either"]),
     except_amount: exactMoneySchema.nullable(),

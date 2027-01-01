@@ -5,6 +5,30 @@ import {
   type EnableBankingSession,
 } from "./enable-banking/types";
 import { createHmac } from "node:crypto";
+import { z } from "zod";
+
+export const accountRefSchema = z.string().regex(/^acc_[A-Za-z0-9_-]{43}$/);
+
+const aliasPairs = z.array(z.tuple([accountRefSchema, accountRefSchema]));
+
+// Never let a repeated source silently choose a target by configuration order.
+export function privateAccountAliases() {
+  const aliases = new Map<string, string>();
+  const raw = process.env.BANK_ACCOUNT_REF_ALIASES?.trim();
+  if (!raw) return aliases;
+  try {
+    const pairs = aliasPairs.parse(JSON.parse(raw));
+    const targets = new Set(pairs.map(([, target]) => target));
+    for (const [old, target] of pairs) {
+      if (targets.has(old) || aliases.has(old)) return new Map<string, string>();
+      aliases.set(old, target);
+    }
+  } catch {
+    // Invalid private configuration must never leak identifiers or block reads.
+    return new Map<string, string>();
+  }
+  return aliases;
+}
 
 export interface TransactionIdentity {
   ref: string | null;

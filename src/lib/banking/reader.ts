@@ -1,4 +1,4 @@
-import { resolveSessionAccounts, stableRef } from "@/lib/transactions-identity";
+import { privateAccountAliases, resolveSessionAccounts, stableRef } from "@/lib/transactions-identity";
 import { randomUUID } from "node:crypto";
 import {
   getBankConnection,
@@ -243,7 +243,26 @@ export function bankAccountScope(
       aliases.push(stableRef(subject, "acc", account.legacyStableIdentity));
     accountAliases[account.uid] = aliases;
   }
-  return { subject, sessionId, accountIdentities, accountAliases };
+  const scope = { subject, sessionId, accountIdentities, accountAliases };
+  const mappings = privateAccountAliases();
+  if (mappings.size) {
+    // Only a unique subject-scoped stable ref can receive private aliases.
+    // Current provider evidence always takes precedence over configuration.
+    const current = accounts.map((account) => {
+      const uid = typeof account === "string" ? account : account.uid;
+      return { uid, ref: accountRef(scope, uid) };
+    });
+    const reserved = new Set([
+      ...current.map(({ ref }) => ref),
+      ...Object.values(accountAliases).flat(),
+    ]);
+    for (const [old, target] of mappings) {
+      if (reserved.has(old)) continue;
+      const matches = current.filter(({ ref }) => ref === target);
+      if (matches.length === 1) accountAliases[matches[0].uid]?.push(old);
+    }
+  }
+  return scope;
 }
 
 export async function readBankAccounts(
