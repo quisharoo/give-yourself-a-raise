@@ -1627,7 +1627,8 @@ test("MCP carries the renewal warning through provider failure, and exposes prov
   });
 });
 
-test("reconnect uses the provider session hash and can still read legacy scoped rules and overrides", async (t) => {
+for (const source of ["details", "private mapping"] as const)
+test(`reconnect uses the provider session hash and reads legacy rules and overrides via ${source}`, async (t) => {
   const previousKey = process.env.BANK_CONNECTION_ENCRYPTION_KEY;
   process.env.BANK_CONNECTION_ENCRYPTION_KEY = Buffer.alloc(32, 33).toString("base64");
   t.after(() => {
@@ -1662,7 +1663,17 @@ test("reconnect uses the provider session hash and can still read legacy scoped 
   };
   const initialRef = await getRef();
   const legacyIdentity = JSON.stringify(["Synthetic", "IE", hash, "EUR", "CARD"]);
-  const legacyRef = stableRef("owner", "acc", legacyIdentity);
+  let legacyRef = stableRef("owner", "acc", legacyIdentity);
+  if (source === "private mapping") {
+    const { accountRef } = await import("./transaction-query");
+    legacyRef = accountRef({ subject: "owner", sessionId: "old-session" }, "old-uid");
+    const previous = process.env.BANK_ACCOUNT_REF_ALIASES;
+    t.after(() => {
+      if (previous === undefined) delete process.env.BANK_ACCOUNT_REF_ALIASES;
+      else process.env.BANK_ACCOUNT_REF_ALIASES = previous;
+    });
+    process.env.BANK_ACCOUNT_REF_ALIASES = JSON.stringify([[legacyRef, initialRef]]);
+  }
   const oldTransactionRef = stableRef("owner", "txn", JSON.stringify([legacyIdentity, ["entry", "private-entry-0"]]));
   await call(dependencies, "find_transactions", range);
   await dependencies.setTransactionOverride("owner", {

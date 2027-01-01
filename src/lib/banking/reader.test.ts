@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BankReadError,
+  bankAccountScope,
   consentStatus,
   readBankAccounts,
   validateBalances,
@@ -280,3 +281,39 @@ for (const balances of [false, true])
           before.filter((row) => row.resource === "balances"),
         );
     });
+
+test("private mappings cannot redirect current references or cross account owners", (t) => {
+  for (const key of ["BANK_CONNECTION_ENCRYPTION_KEY", "BANK_ACCOUNT_REF_ALIASES"]) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  process.env.BANK_CONNECTION_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString("base64");
+  delete process.env.BANK_ACCOUNT_REF_ALIASES;
+  const accounts = [
+    { uid: "a", stableIdentity: "first" },
+    { uid: "b", stableIdentity: "second" },
+    "fallback",
+  ];
+  const baseline = bankAccountScope(connection, accounts);
+  const a = accountRef(baseline, "a");
+  const b = accountRef(baseline, "b");
+  const old = accountRef({ ...scope, sessionId: "previous" }, "past");
+  for (const config of [
+    "invalid",
+    JSON.stringify([[old, a], [old, b]]),
+    JSON.stringify([[a, b]]),
+    JSON.stringify([[baseline.accountAliases.a[0], b]]),
+    JSON.stringify([[old, accountRef(baseline, "fallback")]]),
+    JSON.stringify([[old, a], [a, b]]),
+  ]) {
+    process.env.BANK_ACCOUNT_REF_ALIASES = config;
+    assert.deepEqual(bankAccountScope(connection, accounts), baseline);
+  }
+  process.env.BANK_ACCOUNT_REF_ALIASES = JSON.stringify([[old, a]]);
+  assert.ok(bankAccountScope(connection, accounts).accountAliases.a.includes(old));
+  const other = bankAccountScope({ ...connection, subject: "other" }, accounts);
+  assert.ok(!other.accountAliases.a.includes(old));
+});
